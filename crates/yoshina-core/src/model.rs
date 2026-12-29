@@ -38,10 +38,64 @@ pub trait Model {
     fn convert(&mut self, context: &str, reading: &str) -> Result<String, ModelError>;
 }
 
+/// 読みをそのまま表記として返す model。model の file を読み込めないときに使う。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoModel;
+
+impl Model for NoModel {
+    fn convert(&mut self, _context: &str, reading: &str) -> Result<String, ModelError> {
+        Ok(reading.to_owned())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{Model, ModelError};
+
+    /// test 用の model。受け取った直前の文と読みを覚えて、`reply` が作った表記を返す。
+    pub(crate) struct Fake<F> {
+        reply: F,
+        /// 受け取った、直前の文と読みの組。
+        pub(crate) calls: Vec<(String, String)>,
+    }
+
+    impl<F: FnMut(&str, &str) -> Result<String, ModelError>> Fake<F> {
+        pub(crate) fn new(reply: F) -> Self {
+            Fake {
+                reply,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl<F: FnMut(&str, &str) -> Result<String, ModelError>> Model for Fake<F> {
+        fn convert(&mut self, context: &str, reading: &str) -> Result<String, ModelError> {
+            self.calls.push((context.to_owned(), reading.to_owned()));
+            (self.reply)(context, reading)
+        }
+    }
+
+    /// 読みの中の語を、`words` の表記に置き換える。`words` に無い文字は変えない。
+    pub(crate) fn replace_words(reading: &str, words: &[(&str, &str)]) -> String {
+        words.iter().fold(reading.to_owned(), |text, (from, to)| {
+            text.replace(from, to)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn no_model_returns_the_reading_as_is() {
+        assert_eq!(
+            NoModel.convert("直前の文", "きのう"),
+            Ok("きのう".to_owned())
+        );
+        assert_eq!(NoModel.convert("", ""), Ok(String::new()));
+    }
 
     #[test]
     fn context_tail_short_context_is_returned_as_is() {

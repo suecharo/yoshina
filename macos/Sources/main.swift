@@ -31,4 +31,6 @@ guard let server = IMKServer(name: connectionName, bundleIdentifier: Bundle.main
 }
 // IMKServer は、process が動いている間、保持する。
 _ = server
+// model は、最初の key を待たずに、起動のときに読み込む。
+_ = Engine.model
 NSApplication.shared.run()

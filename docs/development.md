@@ -28,7 +28,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
 
-model の file が無いと、`cargo test` は失敗する。
+model の file が無いと、`cargo test` は失敗する。Mac に入れた yoshina は、読みを変換できない。
 
 ## Mac に入れる
 
@@ -76,7 +76,10 @@ target/make_icon macos/Resources/icon.tiff
 ```bash
 target/release/yoshina convert きょうとではたらく
 target/release/yoshina convert --context 新しい画面に追加する きのう
+target/release/yoshina convert 1000000えんをはらう
 ```
+
+`yoshina convert` は、Mac に入れた yoshina が space で変換するときと、同じ方法で変換する。
 
 ## 変換の精度を測る
 

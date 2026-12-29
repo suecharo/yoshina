@@ -9,6 +9,7 @@ crate-type = ["staticlib", "lib"]
 
 [dependencies]
 yoshina-core = { path = "../yoshina-core" }
+yoshina-zenz = { path = "../yoshina-zenz" }
 
 [dev-dependencies]
 proptest.workspace = true

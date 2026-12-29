@@ -3,18 +3,27 @@
 mod keymap;
 
 use std::ffi::{CStr, CString, c_char};
+use std::ops::Range;
+use std::path::Path;
 
+use yoshina_core::model::NoModel;
 use yoshina_core::session::{Response, Session};
+use yoshina_zenz::Zenz;
 
 pub use keymap::key_event;
+
+/// 読み込んだ model。
+pub struct YoshinaModel {
+    zenz: Zenz,
+}
 
 /// 入力先 1 つぶんの入力の状態と、最後に返した文字。
 pub struct YoshinaSession {
     session: Session,
     commit: CString,
     preedit: CString,
-    /// 入力先に設定してある、下線付きの文字と cursor の位置。
-    shown: (String, usize),
+    /// 入力先に設定してある、下線付きの文字、cursor の位置、選ばれている文節の範囲。
+    shown: (String, usize, Option<Range<usize>>),
 }
 
 /// key を 1 つ処理した結果。`commit` と `preedit` は、同じ `YoshinaSession` の関数を次に呼ぶまで読める。
@@ -26,11 +35,19 @@ pub struct YoshinaResponse {
     pub preedit: *const c_char,
     /// `preedit` の中の cursor の位置。UTF-16 の単位で数える。
     pub cursor: u32,
+    /// `preedit` の中の、選ばれている文節の先頭の位置と長さ。UTF-16 の単位で数える。
+    /// 選ばれている文節が無いときは、長さが 0 である。
+    pub selected_start: u32,
+    pub selected_length: u32,
 }
 
 /// 先頭から `chars` 文字ぶんの長さを、UTF-16 の単位で返す。
 fn utf16_offset(text: &str, chars: usize) -> usize {
     text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+fn to_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 impl YoshinaSession {
@@ -39,19 +56,31 @@ impl YoshinaSession {
             session: Session::new(),
             commit: CString::default(),
             preedit: CString::default(),
-            shown: (String::new(), 0),
+            shown: (String::new(), 0, None),
         }
     }
 
     fn respond(&mut self, response: Response) -> YoshinaResponse {
-        let changed =
-            (response.preedit.as_str(), response.cursor) != (self.shown.0.as_str(), self.shown.1);
+        let shown = (
+            response.preedit.clone(),
+            response.cursor,
+            response.selected.clone(),
+        );
+        let changed = shown != self.shown;
         // 確定する文字を入力先に渡すと、入力先は下線付きの文字を消す。空に設定し直す必要は無い。
         let cleared_by_commit = response.preedit.is_empty() && !response.commit.is_empty();
         let update_preedit = response.handled && changed && !cleared_by_commit;
         let cursor = utf16_offset(&response.preedit, response.cursor);
+        let (selected_start, selected_length) = match &response.selected {
+            Some(range) => {
+                let start = utf16_offset(&response.preedit, range.start);
+                let end = utf16_offset(&response.preedit, range.end);
+                (start, end.saturating_sub(start))
+            }
+            None => (0, 0),
+        };
         if response.handled {
-            self.shown = (response.preedit.clone(), response.cursor);
+            self.shown = shown;
         }
         // 読みと確定する文字は、NUL を含まない。
         self.commit = CString::new(response.commit).unwrap_or_default();
@@ -61,7 +90,9 @@ impl YoshinaSession {
             update_preedit,
             commit: self.commit.as_ptr(),
             preedit: self.preedit.as_ptr(),
-            cursor: u32::try_from(cursor).unwrap_or(u32::MAX),
+            cursor: to_u32(cursor),
+            selected_start: to_u32(selected_start),
+            selected_length: to_u32(selected_length),
         }
     }
 }
@@ -74,6 +105,71 @@ fn empty_response() -> YoshinaResponse {
         commit: c"".as_ptr(),
         preedit: c"".as_ptr(),
         cursor: 0,
+        selected_start: 0,
+        selected_length: 0,
+    }
+}
+
+/// `path` の file から model を読み込む。読み込めないときは、理由を返す。
+fn load_model(path: &Path) -> Result<YoshinaModel, String> {
+    match Zenz::load(path) {
+        Ok(zenz) => Ok(YoshinaModel { zenz }),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// `message` を、NUL で終わる文字列として `buffer` に書く。`size` に収まらない分は、文字の境目で切る。
+///
+/// # Safety
+///
+/// `buffer` は、NULL か、`size` byte を書ける場所である。
+unsafe fn write_message(buffer: *mut c_char, size: usize, message: &str) {
+    if buffer.is_null() || size == 0 {
+        return;
+    }
+    let mut length = message.len().min(size - 1);
+    while !message.is_char_boundary(length) {
+        length -= 1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(message.as_ptr(), buffer.cast::<u8>(), length);
+        *buffer.add(length) = 0;
+    }
+}
+
+/// model を、model を置く dir から読み込む。`yoshina_model_free` で消す。
+///
+/// 読み込めないときは、NULL を返して、理由を `error` に書く。
+///
+/// # Safety
+///
+/// `error` は、NULL か、`error_size` byte を書ける場所である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_model_load(
+    error: *mut c_char,
+    error_size: usize,
+) -> *mut YoshinaModel {
+    match load_model(&yoshina_zenz::default_model_path()) {
+        Ok(model) => {
+            unsafe { write_message(error, error_size, "") };
+            Box::into_raw(Box::new(model))
+        }
+        Err(message) => {
+            unsafe { write_message(error, error_size, &message) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// model を消す。
+///
+/// # Safety
+///
+/// `model` は、NULL か、`yoshina_model_load` が返して、まだ消していない値である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_model_free(model: *mut YoshinaModel) {
+    if !model.is_null() {
+        drop(unsafe { Box::from_raw(model) });
     }
 }
 
@@ -95,15 +191,19 @@ pub unsafe extern "C" fn yoshina_session_free(session: *mut YoshinaSession) {
     }
 }
 
-/// key を 1 つ処理する。
+/// key を 1 つ処理する。space で変換するときに、`model` を使う。
+///
+/// `model` が NULL のときは、読みをそのまま表記にする。
 ///
 /// # Safety
 ///
 /// `session` は、NULL か、`yoshina_session_new` が返して、まだ消していない値である。
+/// `model` は、NULL か、`yoshina_model_load` が返して、まだ消していない値である。同じ `model` を、2 つの thread から同時に渡さない。
 /// `text` は、NULL か、NUL で終わる文字列である。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yoshina_session_handle_key(
     session: *mut YoshinaSession,
+    model: *mut YoshinaModel,
     key_code: u16,
     text: *const c_char,
     modifiers: u32,
@@ -116,13 +216,15 @@ pub unsafe extern "C" fn yoshina_session_handle_key(
     } else {
         unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
     };
-    let response = session
-        .session
-        .handle_key(key_event(key_code, text, modifiers));
+    let event = key_event(key_code, text, modifiers);
+    let response = match unsafe { model.as_mut() } {
+        Some(model) => session.session.handle_key(event, &mut model.zenz),
+        None => session.session.handle_key(event, &mut NoModel),
+    };
     session.respond(response)
 }
 
-/// 入力中の読みを確定する。
+/// 表示されている文字を確定して、直前の文を空にする。
 ///
 /// # Safety
 ///
@@ -148,10 +250,31 @@ mod tests {
     const KEY_LEFT_ARROW: u16 = 0x7B;
     /// 文字を入れる key の keyCode。値は、文字の key なら何でもよい。
     const KEY_LETTER: u16 = 0x00;
+    const KEY_TAB: u16 = 0x30;
     const FLAG_COMMAND: u32 = 1 << 20;
 
     /// C の関数を呼ぶ test 用の包み。
     struct Handle(*mut YoshinaSession);
+
+    /// 実際の model の file を読み込む、test 用の包み。
+    struct LoadedModel(*mut YoshinaModel);
+
+    impl LoadedModel {
+        fn new() -> Self {
+            let mut error = [0 as c_char; 512];
+            let model = unsafe { yoshina_model_load(error.as_mut_ptr(), error.len()) };
+            let message = unsafe { CStr::from_ptr(error.as_ptr()) }.to_str().unwrap();
+            assert!(!model.is_null(), "model を読み込めない: {message}");
+            assert_eq!(message, "");
+            LoadedModel(model)
+        }
+    }
+
+    impl Drop for LoadedModel {
+        fn drop(&mut self) {
+            unsafe { yoshina_model_free(self.0) };
+        }
+    }
 
     /// 返された値を、Rust の値に写したもの。
     #[derive(Debug, PartialEq, Eq)]
@@ -161,6 +284,8 @@ mod tests {
         commit: String,
         preedit: String,
         cursor: u32,
+        /// 選ばれている文節の、先頭の位置と長さ。
+        selected: (u32, u32),
     }
 
     fn seen(response: YoshinaResponse) -> Seen {
@@ -177,6 +302,7 @@ mod tests {
             commit: read(response.commit),
             preedit: read(response.preedit),
             cursor: response.cursor,
+            selected: (response.selected_start, response.selected_length),
         }
     }
 
@@ -185,9 +311,22 @@ mod tests {
             Handle(yoshina_session_new())
         }
 
+        /// model を渡さずに、key を 1 つ処理する。
         fn key(&self, key_code: u16, text: &str, modifiers: u32) -> Seen {
+            self.key_with(std::ptr::null_mut(), key_code, text, modifiers)
+        }
+
+        fn key_with(
+            &self,
+            model: *mut YoshinaModel,
+            key_code: u16,
+            text: &str,
+            modifiers: u32,
+        ) -> Seen {
             let text = CString::new(text).unwrap();
-            seen(unsafe { yoshina_session_handle_key(self.0, key_code, text.as_ptr(), modifiers) })
+            seen(unsafe {
+                yoshina_session_handle_key(self.0, model, key_code, text.as_ptr(), modifiers)
+            })
         }
 
         fn type_keys(&self, keys: &str) -> Seen {
@@ -196,6 +335,12 @@ mod tests {
                 last = Some(self.key(KEY_LETTER, &c.to_string(), 0));
             }
             last.expect("keys が空である")
+        }
+
+        /// 読みを打って、`model` で変換する。
+        fn convert(&self, model: &LoadedModel, keys: &str) -> Seen {
+            self.type_keys(keys);
+            self.key_with(model.0, KEY_SPACE, " ", 0)
         }
 
         fn commit(&self) -> Seen {
@@ -216,6 +361,7 @@ mod tests {
             commit: String::new(),
             preedit: String::new(),
             cursor: 0,
+            selected: (0, 0),
         }
     }
 
@@ -226,6 +372,24 @@ mod tests {
             commit: String::new(),
             preedit: preedit.to_string(),
             cursor,
+            selected: (0, 0),
+        }
+    }
+
+    /// 変換中の表示。表記の全体が選ばれていて、cursor は末尾にある。
+    fn converted(surface: &str) -> Seen {
+        let length = surface.encode_utf16().count() as u32;
+        Seen {
+            selected: (0, length),
+            ..shown(surface, length)
+        }
+    }
+
+    fn committed(commit: &str) -> Seen {
+        Seen {
+            update_preedit: false,
+            commit: commit.to_string(),
+            ..shown("", 0)
         }
     }
 
@@ -245,16 +409,7 @@ mod tests {
     fn handle_key_enter_commits_without_updating_the_preedit() {
         let handle = Handle::new();
         handle.type_keys("kan");
-        assert_eq!(
-            handle.key(KEY_RETURN, "\r", 0),
-            Seen {
-                handled: true,
-                update_preedit: false,
-                commit: "かん".to_string(),
-                preedit: String::new(),
-                cursor: 0,
-            }
-        );
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("かん"));
         assert_eq!(handle.key(KEY_RETURN, "\r", 0), passed());
         // 確定した後に同じ文字を打つと、下線付きの文字を設定し直す。
         assert_eq!(handle.type_keys("ka"), shown("か", 1));
@@ -279,7 +434,7 @@ mod tests {
             update_preedit: false,
             ..shown("か", 1)
         };
-        assert_eq!(handle.key(KEY_SPACE, " ", 0), unchanged);
+        assert_eq!(handle.key(KEY_TAB, "\t", 0), unchanged);
         assert_eq!(
             handle.key(KEY_LETTER, "v", FLAG_COMMAND),
             Seen {
@@ -301,12 +456,15 @@ mod tests {
     #[test]
     fn handle_key_null_and_invalid_text_are_other_keys() {
         let handle = Handle::new();
-        let null_text =
-            unsafe { yoshina_session_handle_key(handle.0, KEY_LETTER, std::ptr::null(), 0) };
+        let no_model = std::ptr::null_mut();
+        let null_text = unsafe {
+            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, std::ptr::null(), 0)
+        };
         assert_eq!(seen(null_text), passed());
         let invalid = [0xFFu8 as c_char, 0];
-        let invalid_text =
-            unsafe { yoshina_session_handle_key(handle.0, KEY_LETTER, invalid.as_ptr(), 0) };
+        let invalid_text = unsafe {
+            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, invalid.as_ptr(), 0)
+        };
         assert_eq!(seen(invalid_text), passed());
     }
 
@@ -314,16 +472,7 @@ mod tests {
     fn commit_commits_the_reading_once() {
         let handle = Handle::new();
         handle.type_keys("kyouhaSlack");
-        assert_eq!(
-            handle.commit(),
-            Seen {
-                handled: true,
-                update_preedit: false,
-                commit: "きょうはSlack".to_string(),
-                preedit: String::new(),
-                cursor: 0,
-            }
-        );
+        assert_eq!(handle.commit(), committed("きょうはSlack"));
         // 読みが空のときは、入力先に何も設定しない。
         assert_eq!(
             handle.commit(),
@@ -337,13 +486,17 @@ mod tests {
     #[test]
     fn null_session_does_nothing() {
         let null = std::ptr::null_mut();
+        let no_model = std::ptr::null_mut();
         let text = CString::new("a").unwrap();
         assert_eq!(
-            seen(unsafe { yoshina_session_handle_key(null, KEY_LETTER, text.as_ptr(), 0) }),
+            seen(unsafe {
+                yoshina_session_handle_key(null, no_model, KEY_LETTER, text.as_ptr(), 0)
+            }),
             passed()
         );
         assert_eq!(seen(unsafe { yoshina_session_commit(null) }), passed());
         unsafe { yoshina_session_free(null) };
+        unsafe { yoshina_model_free(no_model) };
     }
 
     #[test]
@@ -369,6 +522,8 @@ mod tests {
     fn header_declares_every_function() {
         let header = include_str!("../include/yoshina.h");
         for name in [
+            "yoshina_model_load",
+            "yoshina_model_free",
             "yoshina_session_new",
             "yoshina_session_free",
             "yoshina_session_handle_key",
@@ -376,6 +531,177 @@ mod tests {
         ] {
             assert!(header.contains(&format!("{name}(")), "{name} の宣言が無い");
         }
+    }
+
+    #[test]
+    fn handle_key_space_without_a_model_selects_the_whole_reading() {
+        let handle = Handle::new();
+        handle.type_keys("kyou");
+        assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("きょう"));
+        // 変換中の space は、表示を変えない。
+        assert_eq!(
+            handle.key(KEY_SPACE, " ", 0),
+            Seen {
+                update_preedit: false,
+                ..converted("きょう")
+            }
+        );
+        assert_eq!(handle.key(KEY_ESCAPE, "\u{1b}", 0), shown("きょう", 3));
+    }
+
+    #[test]
+    fn handle_key_selection_change_updates_the_preedit_with_the_same_text() {
+        let handle = Handle::new();
+        assert_eq!(handle.type_keys("100"), shown("100", 3));
+        assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("100"));
+        assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), shown("100", 3));
+    }
+
+    #[test]
+    fn handle_key_character_while_converting_commits_and_shows_the_next_reading() {
+        let handle = Handle::new();
+        handle.type_keys("ka");
+        handle.key(KEY_SPACE, " ", 0);
+        assert_eq!(
+            handle.key(KEY_LETTER, "k", 0),
+            Seen {
+                commit: "か".to_string(),
+                ..shown("ｋ", 1)
+            }
+        );
+        handle.key(KEY_LETTER, "i", 0);
+        handle.key(KEY_SPACE, " ", 0);
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("き"));
+    }
+
+    #[test]
+    fn commit_while_converting_commits_the_surface() {
+        let handle = Handle::new();
+        handle.type_keys("ka");
+        handle.key(KEY_SPACE, " ", 0);
+        assert_eq!(handle.commit(), committed("か"));
+    }
+
+    #[test]
+    fn respond_counts_the_selection_in_utf16_units() {
+        let mut session = YoshinaSession::new();
+        let response = session.respond(Response {
+            handled: true,
+            commit: String::new(),
+            preedit: "a😀b😀".to_string(),
+            cursor: 4,
+            selected: Some(1..3),
+        });
+        assert_eq!(response.cursor, 6);
+        assert_eq!((response.selected_start, response.selected_length), (1, 3));
+        assert!(response.update_preedit);
+    }
+
+    #[test]
+    fn load_model_missing_file_returns_the_reason_with_the_path() {
+        let Err(message) = load_model(Path::new("/nonexistent/yoshina/model.gguf")) else {
+            panic!("無い file を読み込めた");
+        };
+        assert!(
+            message.starts_with("/nonexistent/yoshina/model.gguf: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn write_message_cuts_at_a_character_boundary() {
+        let written = |size: usize, message: &str| {
+            let mut buffer = [0x7F as c_char; 16];
+            unsafe { write_message(buffer.as_mut_ptr(), size, message) };
+            // 書いてよい範囲の外は、変えない。
+            assert!(buffer[size..].iter().all(|&byte| byte == 0x7F));
+            if size == 0 {
+                return String::new();
+            }
+            unsafe { CStr::from_ptr(buffer.as_ptr()) }
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(written(16, "abc"), "abc");
+        assert_eq!(written(16, ""), "");
+        assert_eq!(written(4, "abcdef"), "abc");
+        assert_eq!(written(1, "abc"), "");
+        assert_eq!(written(0, "abc"), "");
+        // 「あ」は 3 byte である。途中で切らない。
+        assert_eq!(written(7, "あいう"), "あい");
+        assert_eq!(written(6, "あいう"), "あ");
+        assert_eq!(written(3, "あいう"), "");
+        unsafe { write_message(std::ptr::null_mut(), 16, "abc") };
+    }
+
+    #[test]
+    fn model_converts_the_kana_next_to_digits() {
+        let model = LoadedModel::new();
+        assert_eq!(Handle::new().convert(&model, "100enn"), converted("100円"));
+        assert_eq!(
+            Handle::new().convert(&model, "dai3shou"),
+            converted("第3章")
+        );
+        // model は「1000000えんをはらう」の桁を落とす。yoshina は、数字の桁を変えない。
+        assert_eq!(
+            Handle::new().convert(&model, "1000000ennwoharau"),
+            converted("1000000円を払う")
+        );
+    }
+
+    #[test]
+    fn model_keeps_symbols_and_letters_in_the_reading() {
+        let model = LoadedModel::new();
+        let surface = Handle::new().convert(&model, "uriageha100%tassei").preedit;
+        assert!(surface.contains("100％"), "{surface}");
+        assert!(surface.ends_with("達成"), "{surface}");
+        assert_eq!(
+            Handle::new().convert(&model, "PCwokau"),
+            converted("PCを買う")
+        );
+        let surface = Handle::new().convert(&model, "kank").preedit;
+        assert!(surface.ends_with('ｋ'), "{surface}");
+    }
+
+    #[test]
+    fn model_uses_the_committed_text_as_the_context() {
+        let model = LoadedModel::new();
+        assert_eq!(Handle::new().convert(&model, "kinou"), converted("昨日"));
+
+        let handle = Handle::new();
+        assert_eq!(
+            handle.convert(&model, "atarasiigamennnituikasuru"),
+            converted("新しい画面に追加する")
+        );
+        assert_eq!(
+            handle.key(KEY_RETURN, "\r", 0),
+            committed("新しい画面に追加する")
+        );
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+
+        // 入力先が変わると、直前の文は空になる。
+        handle.key(KEY_RETURN, "\r", 0);
+        handle.commit();
+        assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
+    }
+
+    #[test]
+    fn model_forgets_the_text_deleted_with_backspace() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        // 「機能」を確定してから、backspace を 2 回、入力先の app に渡す。
+        handle.convert(&model, "atarasiigamennnituikasuru");
+        handle.key(KEY_RETURN, "\r", 0);
+        handle.convert(&model, "kinou");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("機能"));
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        for _ in 0..12 {
+            assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), passed());
+        }
+        assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
     }
 
     proptest! {
@@ -400,9 +726,13 @@ mod tests {
         ) {
             let handle = Handle::new();
             let mut preedit = String::new();
+            let mut selected_before = (0, 0);
             for (key_code, text, modifiers) in keys {
                 let response = handle.key(key_code, &text, modifiers);
-                prop_assert!(response.cursor as usize <= response.preedit.encode_utf16().count());
+                let length = response.preedit.encode_utf16().count();
+                prop_assert!(response.cursor as usize <= length);
+                let (start, selected) = response.selected;
+                prop_assert!((start + selected) as usize <= length);
                 if !response.handled {
                     prop_assert!(!response.update_preedit);
                     prop_assert_eq!(&response.commit, "");
@@ -414,6 +744,11 @@ mod tests {
                 if response.preedit != preedit && response.commit.is_empty() {
                     prop_assert!(response.update_preedit);
                 }
+                if response.selected != selected_before && !response.preedit.is_empty() {
+                    // 選ばれている文節が変わると、文字が同じでも設定し直す。
+                    prop_assert!(response.update_preedit);
+                }
+                selected_before = response.selected;
                 preedit = response.preedit;
             }
         }

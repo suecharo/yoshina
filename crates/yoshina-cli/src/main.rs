@@ -6,13 +6,13 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Deserialize;
-use yoshina_core::model::Model;
+use yoshina_core::convert::convert;
 use yoshina_zenz::Zenz;
 
 const USAGE: &str = "\
 使い方:
   yoshina [--model <GGUF の file>] convert [--context <直前の文>] <読み>
-      読みを変換して、表記を表示する。
+      読みを、Mac に入れた yoshina と同じ方法で変換して、表記を表示する。
   yoshina [--model <GGUF の file>] eval ajimee [--outputs] <evaluation_items.json>
       AJIMEE-Bench の一致率と、1 件の変換の時間を表示する。--outputs を付けると、1 件ごとの表記も表示する。
   yoshina [--model <GGUF の file>] generate [--max-new <token の数>]
@@ -76,9 +76,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             };
             let mut zenz = load()?;
             let started = Instant::now();
-            let surface = zenz
-                .convert(&context, reading)
-                .map_err(|error| error.to_string())?;
+            let surface = convert(&mut zenz, &context, reading);
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             println!("{surface}");
             eprintln!("{elapsed:.1} ms");
@@ -125,10 +123,7 @@ fn eval_ajimee(zenz: &mut Zenz, path: &str, outputs: bool) -> Result<(), String>
     let mut times = Vec::with_capacity(items.len());
     for item in &items {
         let started = Instant::now();
-        let surface = match zenz.convert(&item.context_text, &item.input) {
-            Ok(surface) => surface,
-            Err(error) => format!("<{error}>"),
-        };
+        let surface = convert(zenz, &item.context_text, &item.input);
         times.push(started.elapsed().as_secs_f64() * 1000.0);
         if item.expected_output.contains(&surface) {
             matched += 1;

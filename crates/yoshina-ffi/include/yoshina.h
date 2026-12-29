@@ -4,7 +4,11 @@
 #define YOSHINA_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+// 読み込んだ model。
+typedef struct YoshinaModel YoshinaModel;
 
 // 入力先 1 つぶんの入力の状態。
 typedef struct YoshinaSession YoshinaSession;
@@ -18,23 +22,36 @@ typedef struct {
     bool update_preedit;
     // 確定する文字。確定しないときは空である。
     const char *commit;
-    // 下線付きで表示する文字。
+    // 下線付きで表示する文字。入力中は読みで、変換中は表記である。
     const char *preedit;
     // preedit の中の cursor の位置。UTF-16 の単位で数える。
     uint32_t cursor;
+    // preedit の中の、選ばれている文節の先頭の位置と長さ。UTF-16 の単位で数える。
+    // 選ばれている文節が無いときは、長さが 0 である。
+    uint32_t selected_start;
+    uint32_t selected_length;
 } YoshinaResponse;
+
+// model を、model を置く dir から読み込む。yoshina_model_free で消す。
+// 読み込めないときは、NULL を返して、理由を error に書く。error には、error_size byte まで書く。
+YoshinaModel *yoshina_model_load(char *error, size_t error_size);
+
+void yoshina_model_free(YoshinaModel *model);
 
 YoshinaSession *yoshina_session_new(void);
 
 void yoshina_session_free(YoshinaSession *session);
 
-// key を 1 つ処理する。
+// key を 1 つ処理する。space で変換するときに、model を使う。
+// model が NULL のときは、読みをそのまま表記にする。同じ model を、2 つの thread から同時に渡さない。
 // key_code は NSEvent の keyCode、text は NSEvent の characters（UTF-8）、
 // modifiers は NSEvent の modifierFlags の値である。
 YoshinaResponse yoshina_session_handle_key(
-    YoshinaSession *session, uint16_t key_code, const char *text, uint32_t modifiers);
+    YoshinaSession *session, YoshinaModel *model, uint16_t key_code, const char *text,
+    uint32_t modifiers);
 
-// 入力中の読みを確定する。入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
+// 表示されている文字を確定して、直前の文を空にする。
+// 入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
 YoshinaResponse yoshina_session_commit(YoshinaSession *session);
 
 #endif
