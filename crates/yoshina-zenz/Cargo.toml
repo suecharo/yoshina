@@ -1,0 +1,11 @@
+[package]
+name = "yoshina-zenz"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+yoshina-core = { path = "../yoshina-core" }
+
+[dev-dependencies]
+proptest.workspace = true
