@@ -1,0 +1,12 @@
+# yoshina
+
+yoshina は、macOS で使う日本語入力の IME である。かな漢字変換に、小さい言語 model（zenz-v3.5-xsmall）を使う。key の操作は、Google 日本語入力のことえりの割り当てに合わせている。
+
+変換の本体は Rust で書き、macOS の IME の app は Swift で書く。
+
+## docs
+
+- [docs/architecture.md](docs/architecture.md): 変換の本体と macOS の IME の app の役割の分け方、model と llama.cpp、build の制約
+- [docs/input.md](docs/input.md): 入力中と変換中の key の動き、文節、候補の一覧
+- [docs/conversion.md](docs/conversion.md): 読みを表記に変換する方法、model に渡すものと model が返すもの、model の差し替え
+- [docs/evaluation.md](docs/evaluation.md): 変換の精度を測る data と、一致の判定
