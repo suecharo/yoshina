@@ -486,6 +486,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yoshina-ffi"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "yoshina-core",
+]
+
+[[package]]
 name = "yoshina-zenz"
 version = "0.1.0"
 dependencies = [

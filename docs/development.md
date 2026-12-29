@@ -1,6 +1,6 @@
 # 開発の手順
 
-変換の本体を build して、test と測定を実行する手順を書く。構成と制約は [architecture.md](architecture.md) にある。
+yoshina を build して、test と測定を実行する手順と、Mac に入れる手順を書く。構成と制約は [architecture.md](architecture.md) にある。
 
 ## 道具を入れる
 
@@ -29,6 +29,47 @@ cargo fmt --all
 ```
 
 model の file が無いと、`cargo test` は失敗する。
+
+## Mac に入れる
+
+```bash
+macos/install.sh
+```
+
+`macos/install.sh` は、変換の本体と macOS の IME の app を build し、bundle を ad-hoc 署名して、`~/Library/Input Methods/yoshina.app` に置く。その後に、動いている yoshina を止める。macOS は、次に yoshina が使われたときに、置き換えた yoshina を起動する。最後に、置いた bundle を、入力ソースとして macOS に登録する。
+
+最初の 1 回だけ、入力ソースに yoshina を足す。
+
+1. システム設定の「キーボード」を開き、「入力ソース」の「編集…」を押す
+2. 「+」を押し、「日本語」の中の yoshina を選んで、「追加」を押す
+3. menu bar の入力メニューから yoshina を選ぶ
+
+macOS は、入力ソースの一覧を、process ごとの cache に持つ。システム設定の cache が古いと、yoshina が「日本語」の一覧に出ない。出ないときは、システム設定を終了し、システム設定の cache を消してから、開き直す。
+
+```bash
+rm "$(getconf DARWIN_USER_CACHE_DIR)com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le"*
+```
+
+Mac から消すときは、入力ソースから yoshina を外してから、`~/Library/Input Methods/yoshina.app` を消す。
+
+bundle を作るだけのときは、`macos/build.sh` を実行する。bundle は `target/macos/yoshina.app` にできる。
+
+## ローマ字の表を確かめる
+
+ローマ字の表を直したときは、Mozc の repo の `src/data/preedit/romanji-hiragana.tsv` と比べる。Mozc の表と違う行があると、失敗する。
+
+```bash
+cargo run -p yoshina-core --example compare_romaji <Mozc の repo>/src/data/preedit/romanji-hiragana.tsv
+```
+
+## icon を作り直す
+
+入力メニューに出す icon の形は、`macos/icon/make_icon.swift` にある。形を直したときは、`macos/Resources/icon.tiff` を作り直す。
+
+```bash
+swiftc -O -o target/make_icon macos/icon/make_icon.swift -framework AppKit
+target/make_icon macos/Resources/icon.tiff
+```
 
 ## 変換を試す
 

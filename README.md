@@ -7,7 +7,7 @@ yoshina は、macOS で使う日本語入力の IME である。かな漢字変�
 ## docs
 
 - [docs/architecture.md](docs/architecture.md): 変換の本体と macOS の IME の app の役割の分け方、model、build と test の制約
-- [docs/input.md](docs/input.md): 入力中と変換中の key の動き、文節、候補の一覧
+- [docs/input.md](docs/input.md): 入力中と変換中の key の動き、ローマ字、記号、文節、候補の一覧
 - [docs/conversion.md](docs/conversion.md): 読みを表記に変換する方法、model に渡すものと model が返すもの、model の差し替え
 - [docs/evaluation.md](docs/evaluation.md): 変換の精度を測る data と、一致の判定
-- [docs/development.md](docs/development.md): build、test、変換を試す手順、精度を測る手順
+- [docs/development.md](docs/development.md): build、test、Mac に入れる手順、ローマ字の表と icon を直す手順、変換を試す手順、精度を測る手順

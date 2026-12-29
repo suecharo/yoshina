@@ -6,21 +6,31 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 
 | 部分 | 言語 | 役割 |
 |---|---|---|
-| 変換の本体 | Rust | ローマ字からかなへの変換、入力中と変換中の状態、model の呼び出し、候補、文節、評価 |
-| macOS の IME の app | Swift | InputMethodKit で key を受け取る。変換の本体の関数を呼ぶ。変換中の文字と候補の一覧を表示する。確定した表記を入力先に渡す |
+| 変換の本体 | Rust | key の動き、ローマ字からかなへの変換、入力中と変換中の状態、model の呼び出し、候補、文節、評価 |
+| macOS の IME の app | Swift | InputMethodKit で key を受け取る。変換の本体の関数を呼ぶ。下線付きの文字と候補の一覧を表示する。確定した表記を入力先に渡す |
 
-- macOS の IME の app は、入力の状態を持たない。key を変換の本体に渡し、表示する内容を受け取る。変換の本体を、OS に依らない形に保つためである
+- macOS の IME の app は、入力の状態を持たず、key の動きも決めない。macOS から受け取った key の値（key code、文字、修飾 key）を、そのまま変換の本体に渡す。変換の本体は、表示する文字、確定する文字、key を入力先の app に渡すかどうかを返す。変換の本体を OS に依らない形に保つためと、key の動きを変換の本体の test で確かめるためである
+- macOS の IME の app は、入力先ごとに、変換の本体の入力の状態を 1 つ作る
 - 変換の本体は、macOS の API を呼ばない
+- yoshina は、打った key、読み、表記を log に書かない。読みと表記には、人名のような、ほかの人に見せない語が入るためである
 
 ## 変換の本体の crate
 
 | crate | 役割 |
 |---|---|
-| `yoshina-core` | model を動かす部分が満たす形（`Model`）と、かなの変換 |
+| `yoshina-core` | key の動き、ローマ字の表、入力中の状態、かなの変換、model を動かす部分が満たす形（`Model`） |
 | `yoshina-zenz` | zenz-v3.5-xsmall を動かす部分。GGUF の読み込み、tokenizer、model の計算、prompt |
 | `yoshina-cli` | terminal から変換を試す道具と、変換の精度を測る道具 |
+| `yoshina-ffi` | macOS の IME の app が呼ぶ C の関数と、関数の宣言（`include/yoshina.h`）。macOS の key の値を、`yoshina-core` の key に直す |
 
-`yoshina-core` は、`yoshina-zenz` に依存しない。model を差し替えるときに、model を動かす部分の crate だけを足すためである。
+- `yoshina-core` は、`yoshina-zenz` に依存しない。model を差し替えるときに、model を動かす部分の crate だけを足すためである
+- `yoshina-core` は、macOS の key の値を扱わない。ほかの OS に持っていくときに、`yoshina-ffi` に当たる crate だけを足すためである
+
+## macOS の IME の app
+
+- source は `macos/` にある。build は、`swiftc` を直接呼び、`yoshina-ffi` の static library を link する。Xcode を使わずに、Command Line Tools だけで build するためである
+- bundle は、ad-hoc 署名する。署名用の証明書は使わない
+- bundle の ID は `io.github.suecharo.inputmethod.yoshina` である。ID を変えると、ユーザーは入力ソースを足し直すことになる
 
 ## model
 
@@ -37,4 +47,5 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 ## 入力ソース
 
 - yoshina は、ひらがなの入力ソースを 1 つだけ持つ。英数は、macOS の「ABC」で入力する
+- 入力メニューには、「yoshina」の名前で出る
 - 入力ソースの切り替え（cmd+space など）は、macOS が処理する。切り替えの key は、yoshina に届かない

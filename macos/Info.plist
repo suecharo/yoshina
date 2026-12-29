@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ja</string>
+    <key>CFBundleExecutable</key>
+    <string>yoshina</string>
+    <key>CFBundleDisplayName</key>
+    <string>yoshina</string>
+    <key>CFBundleName</key>
+    <string>yoshina</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.suecharo.inputmethod.yoshina</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+
+    <key>LSBackgroundOnly</key>
+    <true/>
+    <key>LSUIElement</key>
+    <true/>
+
+    <key>InputMethodConnectionName</key>
+    <string>io.github.suecharo.inputmethod.yoshina_Connection</string>
+    <key>InputMethodServerControllerClass</key>
+    <string>YoshinaInputController</string>
+
+    <key>TISIntendedLanguage</key>
+    <string>ja</string>
+    <key>TISIconIsTemplate</key>
+    <true/>
+    <key>tsInputMethodIconFileKey</key>
+    <string>icon.tiff</string>
+    <key>tsInputMethodCharacterRepertoireKey</key>
+    <array>
+      <string>Hira</string>
+      <string>Kana</string>
+    </array>
+
+    <key>ComponentInputModeDict</key>
+    <dict>
+      <key>tsInputModeListKey</key>
+      <dict>
+        <key>io.github.suecharo.inputmethod.yoshina.Japanese</key>
+        <dict>
+          <key>TISInputSourceID</key>
+          <string>io.github.suecharo.inputmethod.yoshina.Japanese</string>
+          <key>TISIntendedLanguage</key>
+          <string>ja</string>
+          <key>tsInputModeScriptKey</key>
+          <string>smJapanese</string>
+          <key>tsInputModeDefaultStateKey</key>
+          <true/>
+          <key>tsInputModeIsVisibleKey</key>
+          <true/>
+          <key>tsInputModePrimaryInScriptKey</key>
+          <true/>
+          <key>tsInputModeMenuIconFileKey</key>
+          <string>icon.tiff</string>
+          <key>tsInputModePaletteIconFileKey</key>
+          <string>icon.tiff</string>
+        </dict>
+      </dict>
+      <key>tsVisibleInputModeOrderedArrayKey</key>
+      <array>
+        <string>io.github.suecharo.inputmethod.yoshina.Japanese</string>
+      </array>
+    </dict>
+  </dict>
+</plist>
