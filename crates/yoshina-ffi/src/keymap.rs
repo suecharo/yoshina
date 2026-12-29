@@ -10,6 +10,8 @@ const KEY_ESCAPE: u16 = 0x35;
 const KEY_KEYPAD_ENTER: u16 = 0x4C;
 const KEY_LEFT_ARROW: u16 = 0x7B;
 const KEY_RIGHT_ARROW: u16 = 0x7C;
+const KEY_DOWN_ARROW: u16 = 0x7D;
+const KEY_UP_ARROW: u16 = 0x7E;
 
 // NSEvent の modifierFlags の値。
 const FLAG_SHIFT: u32 = 1 << 17;
@@ -28,6 +30,8 @@ pub fn key_event(key_code: u16, text: &str, modifiers: u32) -> KeyEvent {
         KEY_ESCAPE => Key::Escape,
         KEY_LEFT_ARROW => Key::Left,
         KEY_RIGHT_ARROW => Key::Right,
+        KEY_UP_ARROW => Key::Up,
+        KEY_DOWN_ARROW => Key::Down,
         _ => {
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
@@ -56,8 +60,6 @@ mod tests {
     const KEY_A: u16 = 0x00;
     const KEY_1: u16 = 0x12;
     const KEY_TAB: u16 = 0x30;
-    const KEY_DOWN_ARROW: u16 = 0x7D;
-    const KEY_UP_ARROW: u16 = 0x7E;
     const KEY_FORWARD_DELETE: u16 = 0x75;
     const KEY_KEYPAD_1: u16 = 0x53;
 
@@ -87,6 +89,14 @@ mod tests {
             key_event(KEY_RIGHT_ARROW, "\u{f703}", FLAG_ARROW),
             plain(Key::Right)
         );
+        assert_eq!(
+            key_event(KEY_UP_ARROW, "\u{f700}", FLAG_ARROW),
+            plain(Key::Up)
+        );
+        assert_eq!(
+            key_event(KEY_DOWN_ARROW, "\u{f701}", FLAG_ARROW),
+            plain(Key::Down)
+        );
     }
 
     #[test]
@@ -105,14 +115,6 @@ mod tests {
     #[test]
     fn key_event_other_keys_are_other() {
         assert_eq!(key_event(KEY_TAB, "\t", 0), plain(Key::Other));
-        assert_eq!(
-            key_event(KEY_UP_ARROW, "\u{f700}", FLAG_ARROW),
-            plain(Key::Other)
-        );
-        assert_eq!(
-            key_event(KEY_DOWN_ARROW, "\u{f701}", FLAG_ARROW),
-            plain(Key::Other)
-        );
         assert_eq!(
             key_event(KEY_FORWARD_DELETE, "\u{f728}", 1 << 23),
             plain(Key::Other)

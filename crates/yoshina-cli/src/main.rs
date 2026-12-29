@@ -6,15 +6,20 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Deserialize;
-use yoshina_core::convert::convert;
+use yoshina_core::convert::{candidates, convert};
 use yoshina_zenz::Zenz;
 
 const USAGE: &str = "\
 使い方:
-  yoshina [--model <GGUF の file>] convert [--context <直前の文>] <読み>
+  yoshina [--model <GGUF の file>] convert [--context <直前の文>] [--candidates <数>] <読み>
       読みを、Mac に入れた yoshina と同じ方法で変換して、表記を表示する。
-  yoshina [--model <GGUF の file>] eval ajimee [--outputs] <evaluation_items.json>
+      --candidates を付けると、候補の一覧を表示する。数は、model に作らせる候補の数である。
+  yoshina [--model <GGUF の file>] eval ajimee [--outputs] [--candidates <数>] <evaluation_items.json>
       AJIMEE-Bench の一致率と、1 件の変換の時間を表示する。--outputs を付けると、1 件ごとの表記も表示する。
+      --candidates を付けると、正解が候補の一覧の何番目までに入るかと、一覧を作る時間も表示する。
+  yoshina [--model <GGUF の file>] eval pairs [--candidates <数>]
+      標準入力の 1 行を 1 件として読み、eval ajimee と同じ値を表示する。
+      1 行は、直前の文、読み、正解の表記を tab で区切る。正解の表記は 2 つ以上書ける。
   yoshina [--model <GGUF の file>] generate [--max-new <token の数>]
       標準入力の 1 行を 1 つの prompt として読み、表記、対数確率の合計、token の数、時間（ms）を tab で区切って表示する。
 ";
@@ -71,6 +76,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         ["convert", ..] => {
             let mut rest = args[1..].to_vec();
             let context = take_option(&mut rest, "--context")?.unwrap_or_default();
+            let count = take_count(&mut rest)?;
             let [reading] = rest.as_slice() else {
                 return Err(USAGE.to_owned());
             };
@@ -80,15 +86,45 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             println!("{surface}");
             eprintln!("{elapsed:.1} ms");
+            if let Some(count) = count {
+                let started = Instant::now();
+                let list = candidates(&mut zenz, &context, reading, &surface, count);
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                for candidate in &list[1..] {
+                    println!("{candidate}");
+                }
+                eprintln!("候補の一覧: {elapsed:.1} ms");
+            }
             Ok(())
         }
         ["eval", "ajimee", ..] => {
             let mut rest = args[2..].to_vec();
             let outputs = take_flag(&mut rest, "--outputs");
+            let count = take_count(&mut rest)?;
             let [path] = rest.as_slice() else {
                 return Err(USAGE.to_owned());
             };
-            eval_ajimee(&mut load()?, path, outputs)
+            let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+            let items: Vec<AjimeeItem> =
+                serde_json::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
+            let items = items
+                .into_iter()
+                .map(|item| Item {
+                    index: item.index,
+                    context: item.context_text,
+                    reading: item.input,
+                    expected: item.expected_output,
+                })
+                .collect();
+            evaluate(&mut load()?, items, outputs, count)
+        }
+        ["eval", "pairs", ..] => {
+            let mut rest = args[2..].to_vec();
+            let count = take_count(&mut rest)?;
+            if !rest.is_empty() {
+                return Err(USAGE.to_owned());
+            }
+            evaluate(&mut load()?, read_pairs()?, false, count)
         }
         ["generate", ..] => {
             let mut rest = args[1..].to_vec();
@@ -112,38 +148,127 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[((q * sorted.len() as f64) as usize).min(sorted.len() - 1)]
 }
 
-fn eval_ajimee(zenz: &mut Zenz, path: &str, outputs: bool) -> Result<(), String> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    let items: Vec<AjimeeItem> =
-        serde_json::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
-    if items.is_empty() {
-        return Err(format!("{path}: 1 件も無い"));
+/// `--candidates` の値を `args` から取り除いて返す。
+fn take_count(args: &mut Vec<String>) -> Result<Option<usize>, String> {
+    match take_option(args, "--candidates")? {
+        Some(value) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("--candidates の値が数でない\n\n{USAGE}")),
+        None => Ok(None),
     }
+}
+
+/// 精度を測る 1 件。
+struct Item {
+    index: String,
+    context: String,
+    reading: String,
+    expected: Vec<String>,
+}
+
+/// 標準入力から、tab で区切った件を読む。
+fn read_pairs() -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
+    for (number, line) in std::io::stdin().lock().lines().enumerate() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split('\t').map(str::to_owned);
+        let (Some(context), Some(reading)) = (fields.next(), fields.next()) else {
+            return Err(format!("{} 行目に、読みが無い", number + 1));
+        };
+        let expected: Vec<String> = fields.collect();
+        if reading.is_empty() || expected.is_empty() {
+            return Err(format!("{} 行目に、読みか正解の表記が無い", number + 1));
+        }
+        items.push(Item {
+            index: (number + 1).to_string(),
+            context,
+            reading,
+            expected,
+        });
+    }
+    Ok(items)
+}
+
+/// 小さい順に並べた時間から、中央値、90% の位置の値、最大の値を文字列にする。
+fn summarize(times: &mut [f64]) -> String {
+    times.sort_by(f64::total_cmp);
+    format!(
+        "中央値 {:.1} ms、90% {:.1} ms、最大 {:.1} ms",
+        percentile(times, 0.5),
+        percentile(times, 0.9),
+        times[times.len() - 1]
+    )
+}
+
+/// 一致率と、1 件の時間を表示する。`count` を渡すと、候補の一覧も作って、正解の順位を数える。
+fn evaluate(
+    zenz: &mut Zenz,
+    items: Vec<Item>,
+    outputs: bool,
+    count: Option<usize>,
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Err("1 件も無い".to_owned());
+    }
+    let total = items.len();
+    let percent = |matched: usize| matched as f64 / total as f64 * 100.0;
     let mut matched = 0;
-    let mut times = Vec::with_capacity(items.len());
+    let mut times = Vec::with_capacity(total);
+    let mut list_times = Vec::with_capacity(total);
+    // 正解が、候補の一覧のその順位にあった件数。
+    let mut ranks: Vec<usize> = Vec::new();
+    let mut lengths = Vec::with_capacity(total);
     for item in &items {
         let started = Instant::now();
-        let surface = convert(zenz, &item.context_text, &item.input);
+        let surface = convert(zenz, &item.context, &item.reading);
         times.push(started.elapsed().as_secs_f64() * 1000.0);
-        if item.expected_output.contains(&surface) {
+        if item.expected.contains(&surface) {
             matched += 1;
         }
         if outputs {
             println!("{}\t{surface}", item.index);
         }
+        if let Some(count) = count {
+            let started = Instant::now();
+            let list = candidates(zenz, &item.context, &item.reading, &surface, count);
+            list_times.push(started.elapsed().as_secs_f64() * 1000.0);
+            lengths.push(list.len() as f64);
+            if let Some(rank) = list
+                .iter()
+                .position(|candidate| item.expected.contains(candidate))
+            {
+                if ranks.len() <= rank {
+                    ranks.resize(rank + 1, 0);
+                }
+                ranks[rank] += 1;
+            }
+        }
     }
-    times.sort_by(f64::total_cmp);
-    println!(
-        "一致: {matched}/{} ({:.1}%)",
-        items.len(),
-        matched as f64 / items.len() as f64 * 100.0
-    );
-    println!(
-        "1 件の時間: 中央値 {:.1} ms、90% {:.1} ms、最大 {:.1} ms",
-        percentile(&times, 0.5),
-        percentile(&times, 0.9),
-        times[times.len() - 1]
-    );
+    println!("一致: {matched}/{total} ({:.1}%)", percent(matched));
+    println!("1 件の時間: {}", summarize(&mut times));
+    if count.is_some() {
+        let mut within = 0;
+        for (rank, found) in ranks.iter().enumerate() {
+            within += found;
+            println!(
+                "正解が {} 番目までにある: {within}/{total} ({:.1}%)",
+                rank + 1,
+                percent(within)
+            );
+        }
+        println!("正解が候補の一覧に無い: {}/{total}", total - within);
+        lengths.sort_by(f64::total_cmp);
+        println!(
+            "候補の数: 中央値 {:.0}、最大 {:.0}",
+            percentile(&lengths, 0.5),
+            lengths[lengths.len() - 1]
+        );
+        println!("候補の一覧を作る時間: {}", summarize(&mut list_times));
+    }
     Ok(())
 }
 

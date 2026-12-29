@@ -22,6 +22,7 @@ pub struct YoshinaSession {
     session: Session,
     commit: CString,
     preedit: CString,
+    candidates: CString,
     /// 入力先に設定してある、下線付きの文字、cursor の位置、選ばれている文節の範囲。
     shown: (String, usize, Option<Range<usize>>),
 }
@@ -39,6 +40,11 @@ pub struct YoshinaResponse {
     /// 選ばれている文節が無いときは、長さが 0 である。
     pub selected_start: u32,
     pub selected_length: u32,
+    /// 候補の一覧。候補を改行で区切る。一覧を表示しないときは空である。
+    /// 同じ `YoshinaSession` の関数を次に呼ぶまで読める。
+    pub candidates: *const c_char,
+    /// `candidates` の中の、選ばれている候補の位置。先頭が 0 である。
+    pub candidate: u32,
 }
 
 /// 先頭から `chars` 文字ぶんの長さを、UTF-16 の単位で返す。
@@ -56,6 +62,7 @@ impl YoshinaSession {
             session: Session::new(),
             commit: CString::default(),
             preedit: CString::default(),
+            candidates: CString::default(),
             shown: (String::new(), 0, None),
         }
     }
@@ -82,9 +89,16 @@ impl YoshinaSession {
         if response.handled {
             self.shown = shown;
         }
-        // 読みと確定する文字は、NUL を含まない。
+        // 候補を改行で区切るので、候補の中の改行は空白にする。
+        let candidates: Vec<String> = response
+            .candidates
+            .iter()
+            .map(|candidate| candidate.replace(['\n', '\r'], " "))
+            .collect();
+        // 読み、確定する文字、候補は、NUL を含まない。
         self.commit = CString::new(response.commit).unwrap_or_default();
         self.preedit = CString::new(response.preedit).unwrap_or_default();
+        self.candidates = CString::new(candidates.join("\n")).unwrap_or_default();
         YoshinaResponse {
             handled: response.handled,
             update_preedit,
@@ -93,6 +107,8 @@ impl YoshinaSession {
             cursor: to_u32(cursor),
             selected_start: to_u32(selected_start),
             selected_length: to_u32(selected_length),
+            candidates: self.candidates.as_ptr(),
+            candidate: to_u32(response.candidate),
         }
     }
 }
@@ -107,6 +123,8 @@ fn empty_response() -> YoshinaResponse {
         cursor: 0,
         selected_start: 0,
         selected_length: 0,
+        candidates: c"".as_ptr(),
+        candidate: 0,
     }
 }
 
@@ -191,7 +209,7 @@ pub unsafe extern "C" fn yoshina_session_free(session: *mut YoshinaSession) {
     }
 }
 
-/// key を 1 つ処理する。space で変換するときに、`model` を使う。
+/// key を 1 つ処理する。変換するときと、候補を作るときに、`model` を使う。
 ///
 /// `model` が NULL のときは、読みをそのまま表記にする。
 ///
@@ -251,6 +269,9 @@ mod tests {
     /// 文字を入れる key の keyCode。値は、文字の key なら何でもよい。
     const KEY_LETTER: u16 = 0x00;
     const KEY_TAB: u16 = 0x30;
+    const KEY_DOWN_ARROW: u16 = 0x7D;
+    const KEY_UP_ARROW: u16 = 0x7E;
+    const FLAG_SHIFT: u32 = 1 << 17;
     const FLAG_COMMAND: u32 = 1 << 20;
 
     /// C の関数を呼ぶ test 用の包み。
@@ -286,6 +307,8 @@ mod tests {
         cursor: u32,
         /// 選ばれている文節の、先頭の位置と長さ。
         selected: (u32, u32),
+        candidates: Vec<String>,
+        candidate: u32,
     }
 
     fn seen(response: YoshinaResponse) -> Seen {
@@ -303,6 +326,12 @@ mod tests {
             preedit: read(response.preedit),
             cursor: response.cursor,
             selected: (response.selected_start, response.selected_length),
+            candidates: read(response.candidates)
+                .split('\n')
+                .filter(|candidate| !candidate.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            candidate: response.candidate,
         }
     }
 
@@ -362,6 +391,8 @@ mod tests {
             preedit: String::new(),
             cursor: 0,
             selected: (0, 0),
+            candidates: Vec::new(),
+            candidate: 0,
         }
     }
 
@@ -373,6 +404,17 @@ mod tests {
             preedit: preedit.to_string(),
             cursor,
             selected: (0, 0),
+            candidates: Vec::new(),
+            candidate: 0,
+        }
+    }
+
+    /// 候補の一覧を表示している変換中の表示。`index` の位置の候補が選ばれている。
+    fn listed(candidates: &[&str], index: usize) -> Seen {
+        Seen {
+            candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            candidate: index as u32,
+            ..converted(candidates[index])
         }
     }
 
@@ -538,9 +580,9 @@ mod tests {
         let handle = Handle::new();
         handle.type_keys("kyou");
         assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("きょう"));
-        // 変換中の space は、表示を変えない。
+        // 変換中の左右の矢印は、表示を変えない。
         assert_eq!(
-            handle.key(KEY_SPACE, " ", 0),
+            handle.key(KEY_LEFT_ARROW, "\u{f702}", 0),
             Seen {
                 update_preedit: false,
                 ..converted("きょう")
@@ -550,10 +592,54 @@ mod tests {
     }
 
     #[test]
+    fn handle_key_second_space_lists_the_candidates() {
+        let handle = Handle::new();
+        handle.type_keys("kyou");
+        handle.key(KEY_SPACE, " ", 0);
+        let list = ["きょう", "キョウ"];
+        assert_eq!(handle.key(KEY_SPACE, " ", 0), listed(&list, 1));
+        assert_eq!(handle.key(KEY_DOWN_ARROW, "\u{f701}", 0), listed(&list, 0));
+        assert_eq!(handle.key(KEY_UP_ARROW, "\u{f700}", 0), listed(&list, 1));
+        assert_eq!(handle.key(KEY_SPACE, " ", FLAG_SHIFT), listed(&list, 0));
+        // 候補の一覧は、変換を取り消すと消える。
+        assert_eq!(handle.key(KEY_ESCAPE, "\u{1b}", 0), shown("きょう", 3));
+        handle.key(KEY_SPACE, " ", 0);
+        handle.key(KEY_SPACE, " ", 0);
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("キョウ"));
+    }
+
+    #[test]
+    fn respond_joins_the_candidates_with_newlines() {
+        let mut session = YoshinaSession::new();
+        let response = session.respond(Response {
+            handled: true,
+            preedit: "二".to_string(),
+            cursor: 1,
+            selected: Some(0..1),
+            candidates: vec!["一".to_string(), "二".to_string(), "三\n四".to_string()],
+            candidate: 1,
+            ..Response::default()
+        });
+        let candidates = unsafe { CStr::from_ptr(response.candidates) };
+        assert_eq!(candidates.to_str().unwrap(), "一\n二\n三 四");
+        assert_eq!(response.candidate, 1);
+        let hidden = session.respond(Response::default());
+        assert_eq!(unsafe { CStr::from_ptr(hidden.candidates) }.to_bytes(), b"");
+    }
+
+    #[test]
     fn handle_key_selection_change_updates_the_preedit_with_the_same_text() {
         let handle = Handle::new();
         assert_eq!(handle.type_keys("100"), shown("100", 3));
         assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("100"));
+        // 候補が 1 つのときは、文字が変わらなくても、候補の一覧を返す。
+        assert_eq!(
+            handle.key(KEY_SPACE, " ", 0),
+            Seen {
+                update_preedit: false,
+                ..listed(&["100"], 0)
+            }
+        );
         assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), shown("100", 3));
     }
 
@@ -587,10 +673,10 @@ mod tests {
         let mut session = YoshinaSession::new();
         let response = session.respond(Response {
             handled: true,
-            commit: String::new(),
             preedit: "a😀b😀".to_string(),
             cursor: 4,
             selected: Some(1..3),
+            ..Response::default()
         });
         assert_eq!(response.cursor, 6);
         assert_eq!((response.selected_start, response.selected_length), (1, 3));
@@ -687,6 +773,31 @@ mod tests {
     }
 
     #[test]
+    fn model_lists_candidates_on_the_second_space() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
+        let space = || handle.key_with(model.0, KEY_SPACE, " ", 0);
+        let list = ["昨日", "きのう", "機能", "キノウ"];
+        assert_eq!(space(), listed(&list, 1));
+        assert_eq!(space(), listed(&list, 2));
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("機能"));
+        // 選んで確定した「機能」が、直前の文に入る。
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+    }
+
+    #[test]
+    fn model_candidates_keep_the_digits_in_the_reading() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        handle.convert(&model, "100enn");
+        let candidates = handle.key_with(model.0, KEY_SPACE, " ", 0).candidates;
+        assert_eq!(candidates[0], "100円");
+        assert!(candidates.contains(&"100えん".to_owned()), "{candidates:?}");
+        assert!(candidates.iter().all(|candidate| candidate.contains("100")));
+    }
+
+    #[test]
     fn model_forgets_the_text_deleted_with_backspace() {
         let model = LoadedModel::new();
         let handle = Handle::new();
@@ -733,6 +844,11 @@ mod tests {
                 prop_assert!(response.cursor as usize <= length);
                 let (start, selected) = response.selected;
                 prop_assert!((start + selected) as usize <= length);
+                if response.candidates.is_empty() {
+                    prop_assert_eq!(response.candidate, 0);
+                } else {
+                    prop_assert_eq!(&response.candidates[response.candidate as usize], &response.preedit);
+                }
                 if !response.handled {
                     prop_assert!(!response.update_preedit);
                     prop_assert_eq!(&response.commit, "");

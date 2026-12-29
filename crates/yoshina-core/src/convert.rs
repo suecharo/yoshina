@@ -1,6 +1,10 @@
 //! 読みを model に渡して、表記を作る。
 
+use crate::kana::to_katakana;
 use crate::model::{Model, ModelError};
+
+/// 候補の一覧に並べる、変換で表示した表記と model が作った候補の数の上限。
+pub const CANDIDATE_COUNT: usize = 8;
 
 /// 長い読みを分ける位置の目印にする文字。目印の直後で分ける。
 const BREAKS: [char; 4] = ['、', '。', '？', '！'];
@@ -38,6 +42,49 @@ pub fn convert(model: &mut dyn Model, context: &str, reading: &str) -> String {
         });
     }
     surface
+}
+
+/// 候補の一覧に並べる表記を作る。
+///
+/// 先頭は `first` である。変換で最初に表示した表記を渡す。続けて、model の候補を、確率の高い順に並べる。
+/// `first` と model の候補は、合わせて `count` 個までである。最後に、ひらがなの表記とカタカナの表記を並べる。
+/// 同じ表記は、先に出たほうだけを並べる。読みの中の数字、記号、英字が同じ順番で並んでいない候補は、並べない。
+pub fn candidates(
+    model: &mut dyn Model,
+    context: &str,
+    reading: &str,
+    first: &str,
+    count: usize,
+) -> Vec<String> {
+    let mut list = vec![first.to_owned()];
+    // かなも漢字も無い読みは、表記が 1 つしか無い。
+    if !reading.chars().any(is_japanese) {
+        push_new(&mut list, reading);
+        return list;
+    }
+    if count > 1 {
+        for candidate in model
+            .candidates(context, reading, count)
+            .unwrap_or_default()
+        {
+            if list.len() >= count {
+                break;
+            }
+            if keeps_typed(reading, &candidate) {
+                push_new(&mut list, &candidate);
+            }
+        }
+    }
+    push_new(&mut list, reading);
+    push_new(&mut list, &to_katakana(reading));
+    list
+}
+
+/// `candidate` が空でなく、`list` にまだ無いときに、`list` の末尾に足す。
+fn push_new(list: &mut Vec<String>, candidate: &str) {
+    if !candidate.is_empty() && !list.iter().any(|listed| listed == candidate) {
+        list.push(candidate.to_owned());
+    }
 }
 
 /// 読みを model に渡す。model が長さの error を返すと、読みを 2 つに分けて、左から順に渡す。
@@ -163,7 +210,6 @@ fn split_point(reading: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kana::to_katakana;
     use crate::model::testing::{Fake, replace_words};
     use proptest::prelude::*;
 
@@ -345,6 +391,87 @@ mod tests {
         assert_eq!(convert(&mut model, "", "1Aえん"), "1A0円0");
     }
 
+    /// 何も変換しない model に、候補を持たせる。
+    fn lister(listed: &[&str]) -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        Fake::new(|_, reading| Ok(reading.to_owned())).listing(listed)
+    }
+
+    #[test]
+    fn candidates_start_with_the_first_surface_and_end_with_kana() {
+        let mut model = lister(&["昨日", "機能", "帰納", "紀の", "木野"]);
+        assert_eq!(
+            candidates(&mut model, "直前の文", "きのう", "昨日", 4),
+            ["昨日", "機能", "帰納", "紀の", "きのう", "キノウ"]
+        );
+        assert_eq!(
+            model.list_calls,
+            [("直前の文".to_owned(), "きのう".to_owned(), 4)]
+        );
+        assert!(model.calls.is_empty());
+    }
+
+    #[test]
+    fn candidates_first_surface_outside_the_model_list_counts_as_one() {
+        let mut model = lister(&["下", "舌", "仕立", "した"]);
+        assert_eq!(
+            candidates(&mut model, "", "した", "した", 3),
+            ["した", "下", "舌", "シタ"]
+        );
+    }
+
+    #[test]
+    fn candidates_same_surface_is_listed_once() {
+        let mut model = lister(&["きのう", "機能", "キノウ", "機能", "昨日"]);
+        assert_eq!(
+            candidates(&mut model, "", "きのう", "機能", 5),
+            ["機能", "きのう", "キノウ", "昨日"]
+        );
+        // 変換した表記が、ひらがなの表記と同じとき。
+        let mut model = lister(&["した"]);
+        assert_eq!(
+            candidates(&mut model, "", "した", "した", 5),
+            ["した", "シタ"]
+        );
+    }
+
+    #[test]
+    fn candidates_that_change_typed_characters_are_not_listed() {
+        let mut model = lister(&["100円", "10円", "100縁", "百円", "１００円", "", "1000円"]);
+        assert_eq!(
+            candidates(&mut model, "", "100えん", "100円", 8),
+            ["100円", "100縁", "100えん", "100エン"]
+        );
+    }
+
+    #[test]
+    fn candidates_model_error_leaves_the_first_surface_and_kana() {
+        let mut model = lister(&[]).failing_to_list();
+        assert_eq!(
+            candidates(&mut model, "", "きのう", "昨日", 5),
+            ["昨日", "きのう", "キノウ"]
+        );
+    }
+
+    #[test]
+    fn candidates_small_count_does_not_ask_the_model() {
+        for count in [0, 1] {
+            let mut model = lister(&["機能", "帰納"]);
+            assert_eq!(
+                candidates(&mut model, "", "きのう", "昨日", count),
+                ["昨日", "きのう", "キノウ"]
+            );
+            assert!(model.list_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn candidates_reading_without_kana_has_only_the_reading() {
+        let mut model = lister(&["別の文字"]);
+        assert_eq!(candidates(&mut model, "", "100", "100", 5), ["100"]);
+        assert_eq!(candidates(&mut model, "", "API", "API", 5), ["API"]);
+        assert!(model.list_calls.is_empty());
+    }
+
     #[test]
     fn is_japanese_kana_and_kanji_are_japanese() {
         for c in "あゖんーァヶヺ漢々〆〇𠮷ゝヾｶﾞ".chars() {
@@ -433,6 +560,34 @@ mod tests {
                 prop_assert!(!part.is_empty());
                 prop_assert!(reading.contains(part.as_str()));
             }
+        }
+
+        #[test]
+        fn candidates_any_model_list_is_distinct_and_keeps_typed_characters(
+            reading in any_reading(),
+            listed in proptest::collection::vec(any_surface(), 0..12),
+            count in 0usize..10,
+        ) {
+            prop_assume!(!reading.is_empty());
+            let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+            let mut model = lister(&listed);
+            let first = to_katakana(&reading);
+            let list = candidates(&mut model, "", &reading, &first, count);
+            prop_assert_eq!(&list[0], &first);
+            prop_assert!(list.len() <= count.max(1) + 2);
+            prop_assert!(list.contains(&reading));
+            for (index, candidate) in list.iter().enumerate() {
+                prop_assert!(!candidate.is_empty());
+                prop_assert!(!list[..index].contains(candidate));
+                prop_assert!(keeps_typed(&reading, candidate), "{reading} -> {candidate}");
+            }
+            // model の候補は、model が返した順に並ぶ。
+            let from_model: Vec<&String> = list[1..]
+                .iter()
+                .filter(|candidate| listed.contains(&candidate.as_str()))
+                .collect();
+            let mut rest = listed.iter();
+            prop_assert!(from_model.iter().all(|candidate| rest.any(|one| one == candidate)));
         }
 
         #[test]

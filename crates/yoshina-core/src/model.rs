@@ -36,6 +36,16 @@ pub trait Model {
     ///
     /// `reading` は読み、`context` は直前の文である。直前の文が無いときは、空の文字列を渡す。
     fn convert(&mut self, context: &str, reading: &str) -> Result<String, ModelError>;
+
+    /// 読みの表記の候補を、確率の高い順に、`count` 個まで返す。
+    ///
+    /// 先頭の候補は、`convert` が返す表記と同じとは限らない。
+    fn candidates(
+        &mut self,
+        context: &str,
+        reading: &str,
+        count: usize,
+    ) -> Result<Vec<String>, ModelError>;
 }
 
 /// 読みをそのまま表記として返す model。model の file を読み込めないときに使う。
@@ -46,6 +56,15 @@ impl Model for NoModel {
     fn convert(&mut self, _context: &str, reading: &str) -> Result<String, ModelError> {
         Ok(reading.to_owned())
     }
+
+    fn candidates(
+        &mut self,
+        _context: &str,
+        reading: &str,
+        count: usize,
+    ) -> Result<Vec<String>, ModelError> {
+        Ok(vec![reading.to_owned(); count.min(1)])
+    }
 }
 
 #[cfg(test)]
@@ -55,16 +74,34 @@ pub(crate) mod testing {
     /// test 用の model。受け取った直前の文と読みを覚えて、`reply` が作った表記を返す。
     pub(crate) struct Fake<F> {
         reply: F,
-        /// 受け取った、直前の文と読みの組。
+        /// `candidates` が返す候補。`None` のときは、長さの error を返す。
+        listed: Option<Vec<String>>,
+        /// `convert` が受け取った、直前の文と読みの組。
         pub(crate) calls: Vec<(String, String)>,
+        /// `candidates` が受け取った、直前の文、読み、候補の数の組。
+        pub(crate) list_calls: Vec<(String, String, usize)>,
     }
 
     impl<F: FnMut(&str, &str) -> Result<String, ModelError>> Fake<F> {
         pub(crate) fn new(reply: F) -> Self {
             Fake {
                 reply,
+                listed: Some(Vec::new()),
                 calls: Vec::new(),
+                list_calls: Vec::new(),
             }
+        }
+
+        /// `candidates` が返す候補を決める。
+        pub(crate) fn listing(mut self, candidates: &[&str]) -> Self {
+            self.listed = Some(candidates.iter().map(|&c| c.to_owned()).collect());
+            self
+        }
+
+        /// `candidates` が、長さの error を返すようにする。
+        pub(crate) fn failing_to_list(mut self) -> Self {
+            self.listed = None;
+            self
         }
     }
 
@@ -72,6 +109,20 @@ pub(crate) mod testing {
         fn convert(&mut self, context: &str, reading: &str) -> Result<String, ModelError> {
             self.calls.push((context.to_owned(), reading.to_owned()));
             (self.reply)(context, reading)
+        }
+
+        fn candidates(
+            &mut self,
+            context: &str,
+            reading: &str,
+            count: usize,
+        ) -> Result<Vec<String>, ModelError> {
+            self.list_calls
+                .push((context.to_owned(), reading.to_owned(), count));
+            match &self.listed {
+                Some(candidates) => Ok(candidates.iter().take(count).cloned().collect()),
+                None => Err(ModelError::TooLong),
+            }
         }
     }
 
@@ -95,6 +146,11 @@ mod tests {
             Ok("きのう".to_owned())
         );
         assert_eq!(NoModel.convert("", ""), Ok(String::new()));
+        assert_eq!(
+            NoModel.candidates("直前の文", "きのう", 5),
+            Ok(vec!["きのう".to_owned()])
+        );
+        assert_eq!(NoModel.candidates("", "きのう", 0), Ok(Vec::new()));
     }
 
     #[test]

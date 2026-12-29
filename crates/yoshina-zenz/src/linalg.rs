@@ -277,10 +277,92 @@ pub fn log_prob(logits: &[f32], index: usize) -> f64 {
     f64::from(logits[index] - max) - sum.ln()
 }
 
+/// `logits` の値が大きい順に、`count` 個までの位置と、その位置の対数確率を返す。
+///
+/// 同じ値が並ぶときは、先頭に近い位置を先に返す。
+pub fn top_log_probs(logits: &[f32], count: usize) -> Vec<(usize, f64)> {
+    let count = count.min(logits.len());
+    if count == 0 {
+        return Vec::new();
+    }
+    // 値が大きい順に並べた、位置の list。長さは `count` までである。
+    let mut top: Vec<usize> = Vec::with_capacity(count + 1);
+    for (index, &value) in logits.iter().enumerate() {
+        if top.len() == count && value <= logits[top[count - 1]] {
+            continue;
+        }
+        let at = top.partition_point(|&kept| logits[kept] >= value);
+        top.insert(at, index);
+        top.truncate(count);
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = logits
+        .iter()
+        .map(|&value| f64::from(value - max).exp())
+        .sum();
+    let log_sum = sum.ln();
+    top.into_iter()
+        .map(|index| (index, f64::from(logits[index] - max) - log_sum))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn top_log_probs_known_values() {
+        let logits = [1.0, 3.0, 2.0, -1.0];
+        let top = top_log_probs(&logits, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!((top[0].0, top[1].0), (1, 2));
+        assert!((top[0].1 - log_prob(&logits, 1)).abs() < 1e-12);
+        assert!((top[1].1 - log_prob(&logits, 2)).abs() < 1e-12);
+        assert_eq!(top_log_probs(&logits, 0), []);
+        assert_eq!(top_log_probs(&[], 3), []);
+        // `count` が長さより大きいときは、すべての位置を返す。
+        let all: Vec<usize> = top_log_probs(&logits, 9).iter().map(|&(i, _)| i).collect();
+        assert_eq!(all, [1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn top_log_probs_equal_values_keep_the_first_position_first() {
+        let top: Vec<usize> = top_log_probs(&[2.0, 5.0, 5.0, 2.0, 5.0], 4)
+            .iter()
+            .map(|&(i, _)| i)
+            .collect();
+        assert_eq!(top, [1, 2, 4, 0]);
+    }
+
+    proptest! {
+        #[test]
+        fn top_log_probs_are_sorted_and_match_log_prob(logits in values(1..40), count in 0usize..45) {
+            let top = top_log_probs(&logits, count);
+            prop_assert_eq!(top.len(), count.min(logits.len()));
+            for pair in top.windows(2) {
+                prop_assert!(logits[pair[0].0] >= logits[pair[1].0]);
+                prop_assert!(pair[0].0 != pair[1].0);
+            }
+            for &(index, value) in &top {
+                prop_assert!((value - log_prob(&logits, index)).abs() < 1e-12);
+                prop_assert!(value <= 0.0);
+            }
+            if let Some(&(first, _)) = top.first() {
+                prop_assert_eq!(first, argmax(&logits));
+            }
+            let mut positions: Vec<usize> = top.iter().map(|&(i, _)| i).collect();
+            positions.sort_unstable();
+            positions.dedup();
+            prop_assert_eq!(positions.len(), top.len());
+        }
+
+        #[test]
+        fn top_log_probs_of_every_position_sum_to_one(logits in values(1..40)) {
+            let total: f64 = top_log_probs(&logits, logits.len()).iter().map(|&(_, v)| v.exp()).sum();
+            prop_assert!((total - 1.0).abs() < 1e-9);
+        }
+    }
 
     fn values(len: impl Into<proptest::collection::SizeRange>) -> impl Strategy<Value = Vec<f32>> {
         proptest::collection::vec(-8.0f32..8.0, len)

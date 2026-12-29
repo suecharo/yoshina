@@ -11,6 +11,8 @@ pub enum Key {
     Backspace,
     Left,
     Right,
+    Up,
+    Down,
     /// 上のどれでもない key。
     Other,
 }

@@ -184,8 +184,149 @@ fn generate_stops_at_the_token_limit_and_reports_the_log_prob() {
     assert_eq!(zenz.generate("", 8).unwrap().tokens, 0);
 }
 
+#[test]
+fn generate_beam_width_one_equals_the_greedy_generation() {
+    let zenz = load();
+    for (context, reading) in [
+        ("", "きょうとではたらく"),
+        ("", "きのう"),
+        ("新しい画面に追加する", "きのう"),
+        ("", "かくにんしたい"),
+        ("", "100えん"),
+    ] {
+        let prompt = build_prompt(context, reading);
+        let greedy = zenz.generate(&prompt, 64).unwrap();
+        let beam = zenz.generate_beam(&prompt, 64, 1).unwrap();
+        assert_eq!(beam.len(), 1, "{reading}");
+        assert_eq!(beam[0].text, greedy.text);
+        assert_eq!(beam[0].tokens, greedy.tokens);
+        assert!((beam[0].log_prob - greedy.log_prob).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn generate_beam_returns_distinct_surfaces_in_order_of_probability() {
+    let zenz = load();
+    let beam = zenz
+        .generate_beam(&build_prompt("", "きのう"), 64, 5)
+        .unwrap();
+    assert_eq!(beam.len(), 5);
+    for pair in beam.windows(2) {
+        assert!(pair[0].log_prob >= pair[1].log_prob);
+    }
+    let texts: Vec<&str> = beam.iter().map(|one| one.text.as_str()).collect();
+    assert!(texts.contains(&"昨日"), "{texts:?}");
+    assert!(texts.contains(&"機能"), "{texts:?}");
+    for (index, text) in texts.iter().enumerate() {
+        assert!(!texts[..index].contains(text), "{texts:?}");
+    }
+    assert!(beam.iter().all(|one| one.log_prob < 0.0 && one.tokens >= 2));
+}
+
+#[test]
+fn generate_beam_stops_at_the_token_limit() {
+    let zenz = load();
+    let prompt = build_prompt("", "きょうとではたらく");
+    assert_eq!(zenz.generate_beam(&prompt, 64, 0).unwrap(), []);
+    assert_eq!(zenz.generate_beam("", 64, 3).unwrap(), []);
+    assert_eq!(zenz.generate_beam(&prompt, 0, 3).unwrap(), []);
+    // 1 個の token で止めると、最初の 1 文字の候補が並ぶ。
+    let one = zenz.generate_beam(&prompt, 1, 3).unwrap();
+    assert_eq!(one.len(), 3);
+    assert_eq!(one[0].text, "京");
+    assert!(one.iter().all(|one| one.tokens == 1));
+}
+
+#[test]
+fn generate_beam_over_the_limit_returns_too_long() {
+    let zenz = load();
+    let long = build_prompt("", &"あ".repeat(250));
+    assert_eq!(zenz.generate_beam(&long, 300, 3), Err(ModelError::TooLong));
+    let longer = build_prompt("", &"あ".repeat(1000));
+    assert_eq!(
+        zenz.generate_beam(&longer, 300, 3),
+        Err(ModelError::TooLong)
+    );
+}
+
+#[test]
+fn candidates_known_readings_contain_the_expected_surfaces() {
+    let cases: [(&str, &str, &[&str]); 5] = [
+        ("", "きのう", &["昨日", "機能"]),
+        ("", "かんじ", &["感じ", "漢字"]),
+        ("", "した", &["した", "下"]),
+        ("", "こうえん", &["公園", "講演"]),
+        ("新しい画面に追加する", "きのう", &["機能", "昨日"]),
+    ];
+    let mut zenz = load();
+    for (context, reading, expected) in cases {
+        let candidates = zenz.candidates(context, reading, 8).unwrap();
+        for surface in expected {
+            assert!(
+                candidates.iter().any(|candidate| candidate == surface),
+                "{reading}: {candidates:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn candidates_with_low_probability_are_dropped() {
+    let mut zenz = load();
+    // beam search は、「昨日!」と、prompt の区切りの文字が付いた表記も作る。どれも確率がとても低い。
+    let beam = zenz
+        .generate_beam(&build_prompt("", "きのう"), 11, 10)
+        .unwrap();
+    assert!(beam.iter().any(|one| one.text == "昨日!"));
+    assert!(beam.iter().any(|one| one.text.contains('\u{ee08}')));
+    assert_eq!(
+        zenz.candidates("", "きのう", 10).unwrap(),
+        ["昨日", "きのう", "機能"]
+    );
+    assert_eq!(
+        zenz.candidates("", "した", 10).unwrap(),
+        ["した", "下", "舌", "シタ"]
+    );
+}
+
+#[test]
+fn candidates_count_limits_the_number() {
+    let mut zenz = load();
+    assert_eq!(
+        zenz.candidates("", "きのう", 0).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(zenz.candidates("", "", 5).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        zenz.candidates("", "きのう", 1).unwrap(),
+        [zenz.convert("", "きのう").unwrap()]
+    );
+    assert_eq!(zenz.candidates("", "きのう", 3).unwrap().len(), 3);
+    assert_eq!(
+        zenz.candidates("", &"あ".repeat(250), 3),
+        Err(ModelError::TooLong)
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn candidates_are_distinct_readable_and_repeatable(
+        reading in "[ぁ-ん]{1,16}", context in "[ぁ-ん一-龠、。]{0,30}", count in 1usize..7
+    ) {
+        let mut zenz = load();
+        let candidates = zenz.candidates(&context, &reading, count).unwrap();
+        prop_assert!(!candidates.is_empty() && candidates.len() <= count);
+        for (index, candidate) in candidates.iter().enumerate() {
+            prop_assert!(!candidate.is_empty());
+            prop_assert!(!candidate.contains(char::REPLACEMENT_CHARACTER));
+            let private_use = candidate.chars().any(|c| (0xE000..=0xF8FF).contains(&(c as u32)));
+            prop_assert!(!private_use);
+            prop_assert!(!candidates[..index].contains(candidate));
+        }
+        prop_assert_eq!(zenz.candidates(&context, &reading, count).unwrap(), candidates);
+    }
 
     #[test]
     fn convert_hiragana_reading_returns_a_surface(reading in "[ぁ-ん]{1,24}", context in "[ぁ-ん一-龠、。]{0,50}") {

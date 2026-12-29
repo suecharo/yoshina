@@ -14,8 +14,8 @@ use yoshina_core::kana::to_katakana;
 use yoshina_core::model::{Model, ModelError, context_tail};
 
 use crate::gguf::{Gguf, GgufError};
-use crate::linalg::{argmax, log_prob};
-use crate::network::{ENGRAM_MARKER, Network};
+use crate::linalg::{argmax, log_prob, top_log_probs};
+use crate::network::{ENGRAM_MARKER, Network, State};
 use crate::tokenizer::Tokenizer;
 
 /// prompt の中で、読みの開始を表す文字。
@@ -28,6 +28,12 @@ const CONTEXT_START: char = '\u{ee02}';
 const CONTROL_CHARS: std::ops::RangeInclusive<char> = '\u{ee00}'..='\u{ee07}';
 /// 表記の token の数の上限を決めるときに、読みの文字数に足す数。
 const OUTPUT_MARGIN: usize = 8;
+/// 候補にする表記の、対数確率の下限を決める値。先頭の表記の対数確率から、この値を引いた値が下限である。
+///
+/// 確率がとても低い表記には、読みに無い文字が付いた表記が混じる。
+const CANDIDATE_MARGIN: f64 = 8.0;
+/// Unicode の私用領域。zenz の prompt の区切りの文字が、この範囲にある。
+const PRIVATE_USE: std::ops::RangeInclusive<char> = '\u{e000}'..='\u{f8ff}';
 /// `model_dir()` の dir の中の、model の file の場所。
 const MODEL_FILE: &str = "zenz-v3.5-xsmall/ggml-model-Q8_0.gguf";
 
@@ -160,7 +166,165 @@ impl Zenz {
     }
 }
 
+/// beam search の途中の表記。
+struct Beam {
+    state: State,
+    /// 次の token の logits。
+    logits: Vec<f32>,
+    bytes: Vec<u8>,
+    log_prob: f64,
+    tokens: usize,
+}
+
+impl Zenz {
+    /// prompt の続きを、beam search で作る。確率の高い順に、`beam` 個までの表記を返す。
+    ///
+    /// 表記は、終わりの token が出るか、`max_new_tokens` 個の token を作ると終わる。
+    /// 終わった表記が 1 つも無いまま、prompt と作った token の合計が、model が一度に扱える長さを超えると、`ModelError::TooLong` を返す。
+    pub fn generate_beam(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        beam: usize,
+    ) -> Result<Vec<Generated>, ModelError> {
+        let prompt = self.tokenizer.encode(prompt);
+        if prompt.is_empty() || beam == 0 || max_new_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let room = self.network.context_length().saturating_sub(prompt.len());
+        if room == 0 {
+            return Err(ModelError::TooLong);
+        }
+
+        // prompt の計算は 1 回だけ行い、表記ごとに状態を複製する。
+        let mut state = self.network.new_state();
+        let mut logits = vec![0.0f32; self.network.vocab_size()];
+        let (last, head) = prompt.split_last().expect("prompt は空でない");
+        for &token in head {
+            self.network.step(&mut state, token, None);
+        }
+        self.network.step(&mut state, *last, Some(&mut logits));
+
+        let mut live = vec![Beam {
+            state,
+            logits,
+            bytes: Vec::new(),
+            log_prob: 0.0,
+            tokens: 0,
+        }];
+        // 終わった表記。確率の高い順に、`beam` 個までを持つ。
+        let mut finished: Vec<Generated> = Vec::new();
+        let mut too_long = false;
+        while !live.is_empty() {
+            // 続きの token を、途中の表記ごとに `beam` 個ずつ集めて、確率の高い順に `beam` 個を残す。
+            let mut steps: Vec<(usize, u32, f64)> = Vec::with_capacity(live.len() * beam);
+            for (parent, one) in live.iter().enumerate() {
+                for (token, log_prob) in top_log_probs(&one.logits, beam) {
+                    steps.push((parent, token as u32, one.log_prob + log_prob));
+                }
+            }
+            steps.sort_by(|a, b| b.2.total_cmp(&a.2));
+            steps.truncate(beam);
+
+            let mut children = vec![0usize; live.len()];
+            for &(parent, _, _) in &steps {
+                children[parent] += 1;
+            }
+            let mut parents: Vec<Option<Beam>> = live.into_iter().map(Some).collect();
+            live = Vec::with_capacity(beam);
+            for (parent, token, log_prob) in steps {
+                children[parent] -= 1;
+                // 最後の続きには、複製せずに、元の状態を渡す。
+                let source = if children[parent] == 0 {
+                    parents[parent].take()
+                } else {
+                    None
+                };
+                let one = source.as_ref().or(parents[parent].as_ref());
+                let one = one.expect("続きの元の表記がある");
+                let tokens = one.tokens + 1;
+                if token == self.tokenizer.eos() {
+                    finished.push(Generated {
+                        text: String::from_utf8_lossy(&one.bytes).into_owned(),
+                        log_prob,
+                        tokens,
+                    });
+                    continue;
+                }
+                let mut bytes = one.bytes.clone();
+                bytes.extend_from_slice(self.tokenizer.piece(token));
+                if tokens == max_new_tokens {
+                    finished.push(Generated {
+                        text: String::from_utf8_lossy(&bytes).into_owned(),
+                        log_prob,
+                        tokens,
+                    });
+                    continue;
+                }
+                if tokens == room {
+                    too_long = true;
+                    continue;
+                }
+                let (mut state, mut logits) = match source {
+                    Some(owned) => (owned.state, owned.logits),
+                    None => (one.state.clone(), vec![0.0f32; one.logits.len()]),
+                };
+                self.network.step(&mut state, token, Some(&mut logits));
+                live.push(Beam {
+                    state,
+                    logits,
+                    bytes,
+                    log_prob,
+                    tokens,
+                });
+            }
+
+            finished.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+            finished.truncate(beam);
+            // 途中の表記の確率は、token を足すたびに下がる。終わった表記の `beam` 番目より低い表記は、続けても残らない。
+            if finished.len() == beam {
+                let lowest = finished[beam - 1].log_prob;
+                live.retain(|one| one.log_prob > lowest);
+            }
+        }
+        if finished.is_empty() && too_long {
+            return Err(ModelError::TooLong);
+        }
+        Ok(finished)
+    }
+}
+
 impl Model for Zenz {
+    fn candidates(
+        &mut self,
+        context: &str,
+        reading: &str,
+        count: usize,
+    ) -> Result<Vec<String>, ModelError> {
+        let reading = remove_control_chars(reading);
+        if reading.is_empty() || count == 0 {
+            return Ok(Vec::new());
+        }
+        let max_new_tokens = reading.chars().count() + OUTPUT_MARGIN;
+        let generated =
+            self.generate_beam(&build_prompt(context, &reading), max_new_tokens, count)?;
+        let best = generated.first().map_or(0.0, |one| one.log_prob);
+        let mut candidates: Vec<String> = Vec::with_capacity(generated.len());
+        for one in generated {
+            if best - one.log_prob > CANDIDATE_MARGIN {
+                break;
+            }
+            // 文字の途中で終わった表記と、区切りの文字が入った表記は、候補にしない。
+            let broken = one
+                .text
+                .contains(|c| c == char::REPLACEMENT_CHARACTER || PRIVATE_USE.contains(&c));
+            if !one.text.is_empty() && !broken && !candidates.contains(&one.text) {
+                candidates.push(one.text);
+            }
+        }
+        Ok(candidates)
+    }
+
     fn convert(&mut self, context: &str, reading: &str) -> Result<String, ModelError> {
         let reading = remove_control_chars(reading);
         if reading.is_empty() {

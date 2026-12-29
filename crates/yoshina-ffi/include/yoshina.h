@@ -30,6 +30,10 @@ typedef struct {
     // 選ばれている文節が無いときは、長さが 0 である。
     uint32_t selected_start;
     uint32_t selected_length;
+    // 候補の一覧。候補を改行で区切る。一覧を表示しないときは空である。
+    const char *candidates;
+    // candidates の中の、選ばれている候補の位置。先頭が 0 である。
+    uint32_t candidate;
 } YoshinaResponse;
 
 // model を、model を置く dir から読み込む。yoshina_model_free で消す。
@@ -42,7 +46,7 @@ YoshinaSession *yoshina_session_new(void);
 
 void yoshina_session_free(YoshinaSession *session);
 
-// key を 1 つ処理する。space で変換するときに、model を使う。
+// key を 1 つ処理する。変換するときと、候補を作るときに、model を使う。
 // model が NULL のときは、読みをそのまま表記にする。同じ model を、2 つの thread から同時に渡さない。
 // key_code は NSEvent の keyCode、text は NSEvent の characters（UTF-8）、
 // modifiers は NSEvent の modifierFlags の値である。

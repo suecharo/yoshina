@@ -77,7 +77,10 @@ target/make_icon macos/Resources/icon.tiff
 target/release/yoshina convert きょうとではたらく
 target/release/yoshina convert --context 新しい画面に追加する きのう
 target/release/yoshina convert 1000000えんをはらう
+target/release/yoshina convert --candidates 8 きのう
 ```
+
+`--candidates` を付けると、候補の一覧も表示する。数は、変換の本体が model に作らせる候補の数である。
 
 `yoshina convert` は、Mac に入れた yoshina が space で変換するときと、同じ方法で変換する。
 
@@ -87,4 +90,9 @@ AJIMEE-Bench の repo を取ってきて、`evaluation_items.json` を渡す。�
 
 ```bash
 target/release/yoshina eval ajimee <AJIMEE-Bench の dir>/JWTD_v2/v1/evaluation_items.json
+target/release/yoshina eval ajimee --candidates 8 <AJIMEE-Bench の dir>/JWTD_v2/v1/evaluation_items.json
 ```
+
+`--candidates` を付けると、正解の表記が候補の一覧の何番目までにあるかと、候補の一覧を作る時間も表示する。
+
+ほかの data は、`yoshina eval pairs` に標準入力で渡す。1 行が 1 件で、直前の文、読み、正解の表記を tab で区切る。履歴から作る評価セットは、file に書かずに、pipe で渡す。

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::composition::Composition;
-use crate::convert::convert;
+use crate::convert::{CANDIDATE_COUNT, candidates, convert};
 use crate::key::{Key, KeyEvent};
 use crate::model::{Model, context_tail};
 
@@ -20,6 +20,66 @@ pub struct Response {
     pub cursor: usize,
     /// `preedit` の中の、選ばれている文節の範囲。先頭から数えた文字の数である。入力中は `None` である。
     pub selected: Option<Range<usize>>,
+    /// 候補の一覧。一覧を表示しないときは空である。
+    pub candidates: Vec<String>,
+    /// `candidates` の中の、選ばれている候補の位置。
+    pub candidate: usize,
+}
+
+/// 変換中の表記と候補。
+#[derive(Debug, Clone)]
+struct Conversion {
+    /// 候補。先頭は、変換で最初に表示した表記である。候補の一覧を作る前は、先頭の 1 つだけを持つ。
+    candidates: Vec<String>,
+    /// 選ばれている候補の位置。
+    selected: usize,
+    /// 候補の一覧を作って、表示しているか。
+    listed: bool,
+}
+
+impl Conversion {
+    fn surface(&self) -> &str {
+        &self.candidates[self.selected]
+    }
+}
+
+/// 修飾 key と合わせて読んだ key。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Char(char),
+    Space,
+    ShiftSpace,
+    Enter,
+    Escape,
+    Backspace,
+    Left,
+    Right,
+    Up,
+    Down,
+    /// key の表に無い key。
+    Other,
+}
+
+impl Input {
+    /// 文字を入れる key と shift+space のほかは、修飾 key を押すと、表に無い key になる。
+    fn read(event: KeyEvent) -> Self {
+        let modifiers = event.modifiers;
+        let control_or_option = modifiers.control || modifiers.option;
+        match event.key {
+            Key::Char(c) if c.is_ascii_graphic() && !control_or_option => Input::Char(c),
+            Key::Space if modifiers.shift && !control_or_option => Input::ShiftSpace,
+            _ if modifiers.shift || control_or_option => Input::Other,
+            Key::Char(_) | Key::Other => Input::Other,
+            Key::Space => Input::Space,
+            Key::Enter => Input::Enter,
+            Key::Escape => Input::Escape,
+            Key::Backspace => Input::Backspace,
+            Key::Left => Input::Left,
+            Key::Right => Input::Right,
+            Key::Up => Input::Up,
+            Key::Down => Input::Down,
+        }
+    }
 }
 
 /// 入力先 1 つぶんの入力の状態。
@@ -27,8 +87,8 @@ pub struct Response {
 pub struct Session {
     /// 読み。変換中も、変換する前のまま持つ。
     composition: Composition,
-    /// 変換中の表記。入力中は `None` である。
-    conversion: Option<String>,
+    /// 変換中の表記と候補。入力中は `None` である。
+    conversion: Option<Conversion>,
     /// 直前の文。同じ入力先に確定した表記をつないだものの、末尾の部分である。
     context: String,
 }
@@ -38,29 +98,20 @@ impl Session {
         Self::default()
     }
 
-    /// key を 1 つ処理する。space で変換するときに、`model` に読みを渡す。
+    /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` に読みを渡す。
     pub fn handle_key(&mut self, event: KeyEvent, model: &mut dyn Model) -> Response {
-        let modifiers = event.modifiers;
-        if modifiers.command {
+        if event.modifiers.command {
             self.passed_to_app(event);
             return self.response(false, String::new());
         }
-        // 文字を入れる key のほかは、修飾 key を押すと、表に無い key になる。
-        let key = match event.key {
-            Key::Char(c) if c.is_ascii_graphic() && !modifiers.control && !modifiers.option => {
-                Key::Char(c)
-            }
-            Key::Char(_) => Key::Other,
-            _ if modifiers.shift || modifiers.control || modifiers.option => Key::Other,
-            key => key,
-        };
+        let input = Input::read(event);
 
         if self.conversion.is_some() {
-            return self.handle_converting(key);
+            return self.handle_converting(input, model);
         }
         if self.composition.is_empty() {
-            return match key {
-                Key::Char(c) => {
+            return match input {
+                Input::Char(c) => {
                     self.composition.insert(c);
                     self.response(true, String::new())
                 }
@@ -72,44 +123,73 @@ impl Session {
         }
 
         let mut commit = String::new();
-        match key {
-            Key::Char(c) => self.composition.insert(c),
-            Key::Space => {
+        match input {
+            Input::Char(c) => self.composition.insert(c),
+            Input::Space => {
                 let reading = self.composition.committed();
-                self.conversion = Some(convert(model, &self.context, &reading));
+                self.conversion = Some(Conversion {
+                    candidates: vec![convert(model, &self.context, &reading)],
+                    selected: 0,
+                    listed: false,
+                });
             }
-            Key::Enter => {
+            Input::Enter => {
                 commit = self.composition.committed();
                 self.composition.clear();
                 self.add_context(&commit);
             }
-            Key::Escape => self.composition.clear(),
-            Key::Backspace => self.composition.backspace(),
-            Key::Left => self.composition.move_left(),
-            Key::Right => self.composition.move_right(),
-            Key::Other => {}
+            Input::Escape => self.composition.clear(),
+            Input::Backspace => self.composition.backspace(),
+            Input::Left => self.composition.move_left(),
+            Input::Right => self.composition.move_right(),
+            Input::ShiftSpace | Input::Up | Input::Down | Input::Other => {}
         }
         self.response(true, commit)
     }
 
     /// 変換中の key を処理する。
-    fn handle_converting(&mut self, key: Key) -> Response {
+    fn handle_converting(&mut self, input: Input, model: &mut dyn Model) -> Response {
         let mut commit = String::new();
-        match key {
-            Key::Enter => commit = self.commit_conversion(),
-            Key::Escape | Key::Backspace => self.conversion = None,
-            Key::Char(c) => {
+        match input {
+            Input::Enter => commit = self.commit_conversion(),
+            Input::Escape | Input::Backspace => self.conversion = None,
+            Input::Char(c) => {
                 commit = self.commit_conversion();
                 self.composition.insert(c);
             }
-            Key::Space | Key::Left | Key::Right | Key::Other => {}
+            Input::Space | Input::Down => self.select_candidate(model, true),
+            Input::ShiftSpace | Input::Up => self.select_candidate(model, false),
+            Input::Left | Input::Right | Input::Other => {}
         }
         self.response(true, commit)
     }
 
+    /// 次の候補か、前の候補を選ぶ。候補の一覧は、最初に選ぶときに作る。
+    ///
+    /// 末尾の候補の次は、先頭の候補である。先頭の候補の前は、末尾の候補である。
+    fn select_candidate(&mut self, model: &mut dyn Model, forward: bool) {
+        let Some(conversion) = &mut self.conversion else {
+            return;
+        };
+        if !conversion.listed {
+            let reading = self.composition.committed();
+            let first = conversion.surface().to_owned();
+            conversion.candidates =
+                candidates(model, &self.context, &reading, &first, CANDIDATE_COUNT);
+            conversion.selected = 0;
+            conversion.listed = true;
+        }
+        let count = conversion.candidates.len();
+        let step = if forward { 1 } else { count - 1 };
+        conversion.selected = (conversion.selected + step) % count;
+    }
+
     /// 変換中の表記を確定して、読みを空にする。確定した表記を返す。
     fn commit_conversion(&mut self) -> String {
-        let surface = self.conversion.take().unwrap_or_default();
+        let surface = match self.conversion.take() {
+            Some(conversion) => conversion.surface().to_owned(),
+            None => String::new(),
+        };
         self.composition.clear();
         self.add_context(&surface);
         surface
@@ -118,7 +198,7 @@ impl Session {
     /// 表示されている文字を確定して、直前の文を空にする。入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
     pub fn commit(&mut self) -> Response {
         let commit = match self.conversion.take() {
-            Some(surface) => surface,
+            Some(conversion) => conversion.surface().to_owned(),
             None => self.composition.committed(),
         };
         self.composition.clear();
@@ -149,14 +229,21 @@ impl Session {
 
     fn response(&self, handled: bool, commit: String) -> Response {
         match &self.conversion {
-            Some(surface) => {
+            Some(conversion) => {
+                let surface = conversion.surface();
                 let length = surface.chars().count();
                 Response {
                     handled,
                     commit,
-                    preedit: surface.clone(),
+                    preedit: surface.to_owned(),
                     cursor: length,
                     selected: Some(0..length),
+                    candidates: if conversion.listed {
+                        conversion.candidates.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    candidate: conversion.selected,
                 }
             }
             None => Response {
@@ -164,7 +251,7 @@ impl Session {
                 commit,
                 preedit: self.composition.text(),
                 cursor: self.composition.cursor(),
-                selected: None,
+                ..Response::default()
             },
         }
     }
@@ -173,19 +260,22 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::CANDIDATE_COUNT;
     use crate::kana::to_katakana;
     use crate::key::Modifiers;
     use crate::model::testing::{Fake, replace_words};
     use crate::model::{CONTEXT_CHARS, ModelError, NoModel};
     use proptest::prelude::*;
 
-    const SPECIAL_KEYS: [Key; 7] = [
+    const SPECIAL_KEYS: [Key; 9] = [
         Key::Space,
         Key::Enter,
         Key::Escape,
         Key::Backspace,
         Key::Left,
         Key::Right,
+        Key::Up,
+        Key::Down,
         Key::Other,
     ];
 
@@ -233,10 +323,18 @@ mod tests {
     fn shown(preedit: &str, cursor: usize) -> Response {
         Response {
             handled: true,
-            commit: String::new(),
             preedit: preedit.to_string(),
             cursor,
-            selected: None,
+            ..Response::default()
+        }
+    }
+
+    /// 候補の一覧を表示している変換中の表示。`index` の位置の候補が選ばれている。
+    fn listed(candidates: &[&str], index: usize) -> Response {
+        Response {
+            candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            candidate: index,
+            ..converted(candidates[index])
         }
     }
 
@@ -318,7 +416,9 @@ mod tests {
     fn keys_outside_the_table_do_nothing_while_typing() {
         let mut session = typed("ka");
         let unchanged = shown("か", 1);
-        assert_eq!(press(&mut session, Key::Other), unchanged);
+        for key in [Key::Other, Key::Up, Key::Down] {
+            assert_eq!(press(&mut session, key), unchanged, "{key:?}");
+        }
         for key in SPECIAL_KEYS {
             for event in [
                 with(key, |m| m.shift = true),
@@ -410,7 +510,9 @@ mod tests {
         prop_oneof![
             8 => any::<char>().prop_map(Key::Char),
             20 => proptest::char::range('!', '~').prop_map(Key::Char),
-            1 => Just(Key::Space),
+            3 => Just(Key::Space),
+            1 => Just(Key::Up),
+            1 => Just(Key::Down),
             2 => Just(Key::Enter),
             1 => Just(Key::Escape),
             3 => Just(Key::Backspace),
@@ -562,16 +664,27 @@ mod tests {
         let mut session = converting();
         let unchanged = converted("キョウ");
         let mut model = katakana();
-        for key in [Key::Space, Key::Left, Key::Right, Key::Other] {
+        for key in [Key::Left, Key::Right, Key::Other] {
             let response = session.handle_key(KeyEvent::plain(key), &mut model);
             assert_eq!(response, unchanged, "{key:?}");
         }
         for key in SPECIAL_KEYS {
             for event in [
-                with(key, |m| m.shift = true),
                 with(key, |m| m.control = true),
                 with(key, |m| m.option = true),
+                with(key, |m| {
+                    m.shift = true;
+                    m.control = true;
+                }),
             ] {
+                assert_eq!(
+                    session.handle_key(event, &mut model),
+                    unchanged,
+                    "{event:?}"
+                );
+            }
+            if key != Key::Space {
+                let event = with(key, |m| m.shift = true);
                 assert_eq!(
                     session.handle_key(event, &mut model),
                     unchanged,
@@ -583,6 +696,209 @@ mod tests {
         assert_eq!(session.handle_key(event, &mut model), unchanged);
         assert_eq!(press(&mut session, Key::Char('あ')), unchanged);
         assert!(model.calls.is_empty());
+        assert!(model.list_calls.is_empty());
+    }
+
+    const KINOU: [&str; 5] = ["昨日", "機能", "帰納", "きのう", "キノウ"];
+
+    /// 「きのう」を「昨日」に変換し、候補に「昨日」「機能」「帰納」を返す test 用の model。
+    fn kinou_model() -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        words(&[("きのう", "昨日")]).listing(&["昨日", "機能", "帰納"])
+    }
+
+    /// 「きのう」を打って、「昨日」に変換した状態。
+    fn kinou() -> Session {
+        let mut session = typed("kinou");
+        let mut model = kinou_model();
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("昨日")
+        );
+        // 変換のときには、候補を作らない。
+        assert!(model.list_calls.is_empty());
+        session
+    }
+
+    fn next(session: &mut Session) -> Response {
+        session.handle_key(KeyEvent::plain(Key::Space), &mut kinou_model())
+    }
+
+    fn previous(session: &mut Session) -> Response {
+        session.handle_key(with(Key::Space, |m| m.shift = true), &mut kinou_model())
+    }
+
+    #[test]
+    fn second_space_lists_the_candidates_and_selects_the_second() {
+        let mut session = kinou();
+        let mut model = kinou_model();
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            listed(&KINOU, 1)
+        );
+        assert_eq!(
+            model.list_calls,
+            [(String::new(), "きのう".to_owned(), CANDIDATE_COUNT)]
+        );
+        assert!(model.calls.is_empty());
+    }
+
+    #[test]
+    fn space_selects_the_next_candidate_and_returns_to_the_first() {
+        let mut session = kinou();
+        for index in [1, 2, 3, 4, 0, 1] {
+            assert_eq!(next(&mut session), listed(&KINOU, index));
+        }
+    }
+
+    #[test]
+    fn shifted_space_selects_the_previous_candidate_and_returns_to_the_last() {
+        let mut session = kinou();
+        for index in [4, 3, 2, 1, 0, 4] {
+            assert_eq!(previous(&mut session), listed(&KINOU, index));
+        }
+        assert_eq!(next(&mut session), listed(&KINOU, 0));
+    }
+
+    #[test]
+    fn down_and_up_arrows_select_candidates_like_space() {
+        let mut session = kinou();
+        let mut model = kinou_model();
+        let mut press_with = |key| session.handle_key(KeyEvent::plain(key), &mut model);
+        assert_eq!(press_with(Key::Down), listed(&KINOU, 1));
+        assert_eq!(press_with(Key::Down), listed(&KINOU, 2));
+        assert_eq!(press_with(Key::Up), listed(&KINOU, 1));
+        assert_eq!(press_with(Key::Up), listed(&KINOU, 0));
+        assert_eq!(press_with(Key::Up), listed(&KINOU, 4));
+        // 候補は、一覧を最初に表示するときに 1 回だけ作る。
+        assert_eq!(model.list_calls.len(), 1);
+    }
+
+    #[test]
+    fn candidates_are_made_with_the_context() {
+        let mut session = with_context();
+        type_keys(&mut session, "kinou");
+        let mut model = kinou_model();
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(
+            model.list_calls,
+            [(
+                "昨日の会議で".to_owned(),
+                "きのう".to_owned(),
+                CANDIDATE_COUNT
+            )]
+        );
+    }
+
+    #[test]
+    fn enter_commits_the_selected_candidate() {
+        let mut session = kinou();
+        next(&mut session);
+        assert_eq!(press(&mut session, Key::Enter), committed("機能"));
+        assert_eq!(press(&mut session, Key::Enter), Response::default());
+        // 選んで確定した候補が、直前の文に入る。
+        assert_eq!(context_seen(&mut session, "ka"), "機能");
+    }
+
+    #[test]
+    fn character_commits_the_selected_candidate_and_starts_the_next_reading() {
+        let mut session = kinou();
+        next(&mut session);
+        next(&mut session);
+        assert_eq!(
+            press(&mut session, Key::Char('g')),
+            Response {
+                commit: "帰納".to_string(),
+                ..shown("ｇ", 1)
+            }
+        );
+    }
+
+    #[test]
+    fn escape_and_backspace_close_the_candidates_and_return_to_the_reading() {
+        for key in [Key::Escape, Key::Backspace] {
+            let mut session = kinou();
+            next(&mut session);
+            next(&mut session);
+            assert_eq!(press(&mut session, key), shown("きのう", 3), "{key:?}");
+            // 変換し直すと、先頭の候補に戻り、候補を作り直す。
+            let mut model = kinou_model();
+            assert_eq!(
+                session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+                converted("昨日")
+            );
+            assert_eq!(
+                session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+                listed(&KINOU, 1)
+            );
+            assert_eq!(model.list_calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn commit_commits_the_selected_candidate() {
+        let mut session = kinou();
+        next(&mut session);
+        assert_eq!(session.commit(), committed("機能"));
+        assert_eq!(session.commit(), shown("", 0));
+    }
+
+    #[test]
+    fn command_keys_keep_the_listed_candidates() {
+        let mut session = kinou();
+        next(&mut session);
+        let unhandled = Response {
+            handled: false,
+            ..listed(&KINOU, 1)
+        };
+        assert_eq!(
+            send(&mut session, with(Key::Char('v'), |m| m.command = true)),
+            unhandled
+        );
+        assert_eq!(next(&mut session), listed(&KINOU, 2));
+    }
+
+    #[test]
+    fn keys_that_do_nothing_keep_the_listed_candidates() {
+        let mut session = kinou();
+        next(&mut session);
+        for key in [Key::Left, Key::Right, Key::Other] {
+            assert_eq!(press(&mut session, key), listed(&KINOU, 1), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn reading_with_one_candidate_lists_only_that_candidate() {
+        let mut session = typed("100");
+        let mut model = kinou_model();
+        let mut space = || session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(space(), converted("100"));
+        assert_eq!(space(), listed(&["100"], 0));
+        assert_eq!(space(), listed(&["100"], 0));
+        assert!(model.list_calls.is_empty());
+    }
+
+    #[test]
+    fn candidates_without_a_model_are_hiragana_and_katakana() {
+        let mut session = typed("kyou");
+        assert_eq!(press(&mut session, Key::Space), converted("きょう"));
+        assert_eq!(
+            press(&mut session, Key::Space),
+            listed(&["きょう", "キョウ"], 1)
+        );
+        assert_eq!(
+            press(&mut session, Key::Space),
+            listed(&["きょう", "キョウ"], 0)
+        );
+    }
+
+    #[test]
+    fn candidates_model_error_leaves_the_first_surface_and_kana() {
+        let mut session = typed("kinou");
+        let mut model = words(&[("きのう", "昨日")]).failing_to_list();
+        let mut space = || session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(space(), converted("昨日"));
+        assert_eq!(space(), listed(&["昨日", "きのう", "キノウ"], 1));
     }
 
     #[test]
@@ -782,7 +1098,7 @@ mod tests {
             events in proptest::collection::vec(any_event(), 0..80)
         ) {
             let mut session = Session::new();
-            let mut model = katakana();
+            let mut model = katakana().listing(&["一", "二", "三"]);
             let mut before = Response::default();
             for event in events {
                 let response = session.handle_key(event, &mut model);
@@ -794,12 +1110,24 @@ mod tests {
                     prop_assert_eq!(response.cursor, length);
                     prop_assert!(length > 0);
                 }
+                if response.candidates.is_empty() {
+                    prop_assert_eq!(response.candidate, 0);
+                } else {
+                    // 候補の一覧を表示している間は、選ばれている候補が表示されている。
+                    prop_assert!(response.selected.is_some());
+                    prop_assert_eq!(&response.candidates[response.candidate], &response.preedit);
+                    for (index, candidate) in response.candidates.iter().enumerate() {
+                        prop_assert!(!response.candidates[..index].contains(candidate));
+                    }
+                }
                 if !response.handled {
                     // 処理しなかった key は、表示も確定も変えない。
                     prop_assert_eq!(&response.commit, "");
                     prop_assert_eq!(&response.preedit, &before.preedit);
                     prop_assert_eq!(response.cursor, before.cursor);
                     prop_assert_eq!(&response.selected, &before.selected);
+                    prop_assert_eq!(&response.candidates, &before.candidates);
+                    prop_assert_eq!(response.candidate, before.candidate);
                 }
                 if before.preedit.is_empty() {
                     // 読みが空のときは、文字を入れる key だけを処理する。

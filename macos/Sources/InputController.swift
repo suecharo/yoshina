@@ -55,6 +55,7 @@ final class YoshinaInputController: IMKInputController {
         if let client = sender as? (any IMKTextInput) {
             apply(yoshina_session_commit(session), to: client)
         }
+        CandidateWindow.shared.hide()
         super.deactivateServer(sender)
     }
 
@@ -64,6 +65,12 @@ final class YoshinaInputController: IMKInputController {
         if !commit.isEmpty {
             client.insertText(commit, replacementRange: unspecified)
         }
+        updatePreedit(response, in: client)
+        showCandidates(response, in: client)
+    }
+
+    private func updatePreedit(_ response: YoshinaResponse, in client: any IMKTextInput) {
+        let unspecified = NSRange(location: NSNotFound, length: NSNotFound)
         guard response.update_preedit else { return }
         let preedit = NSMutableAttributedString(string: String(cString: response.preedit))
         let whole = NSRange(location: 0, length: preedit.length)
@@ -78,6 +85,22 @@ final class YoshinaInputController: IMKInputController {
             preedit,
             selectionRange: NSRange(location: Int(response.cursor), length: 0),
             replacementRange: unspecified)
+    }
+
+    /// 候補の一覧を、選ばれている文節の下に表示する。候補が無いときは、一覧を消す。
+    private func showCandidates(_ response: YoshinaResponse, in client: any IMKTextInput) {
+        let candidates = String(cString: response.candidates).split(separator: "\n").map(String.init)
+        guard !candidates.isEmpty else {
+            CandidateWindow.shared.hide()
+            return
+        }
+        var anchor = NSRect.zero
+        client.attributes(forCharacterIndex: Int(response.selected_start), lineHeightRectangle: &anchor)
+        if anchor == .zero {
+            // 文字の位置を返さない app では、mouse の位置に表示する。
+            anchor = NSRect(origin: NSEvent.mouseLocation, size: .zero)
+        }
+        CandidateWindow.shared.show(candidates: candidates, selected: Int(response.candidate), anchor: anchor)
     }
 
     private func setMark(_ style: Int, on text: NSMutableAttributedString, range: NSRange) {
