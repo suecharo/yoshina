@@ -10,6 +10,11 @@
 // 読み込んだ model。
 typedef struct YoshinaModel YoshinaModel;
 
+// 直前の文。process に 1 つ作る。
+// macOS は、入力ソースが切り替わるたびに、入力先の入力の状態を作り直させる。
+// 直前の文は、入力の状態を作り直しても残るように、入力の状態の外に持つ。
+typedef struct YoshinaContext YoshinaContext;
+
 // 入力先 1 つぶんの入力の状態。
 typedef struct YoshinaSession YoshinaSession;
 
@@ -50,21 +55,30 @@ YoshinaModel *yoshina_model_load(char *error, size_t error_size);
 
 void yoshina_model_free(YoshinaModel *model);
 
+YoshinaContext *yoshina_context_new(void);
+
+void yoshina_context_free(YoshinaContext *context);
+
+// 直前の文を空にする。前面の app が変わった後に、次の key を渡す前に呼ぶ。
+void yoshina_context_clear(YoshinaContext *context);
+
 YoshinaSession *yoshina_session_new(void);
 
 void yoshina_session_free(YoshinaSession *session);
 
 // key を 1 つ処理する。変換するときと、候補を作るときに、model を使う。
 // model が NULL のときは、読みをそのまま表記にする。同じ model を、2 つの thread から同時に渡さない。
+// context は直前の文で、変換に使い、確定した文字を後ろに足す。NULL のときは、直前の文が無いものとして変換する。
+// 同じ context を、2 つの thread から同時に渡さない。
 // key_code は NSEvent の keyCode、text は NSEvent の characters（UTF-8）、
 // modifiers は NSEvent の modifierFlags の値である。
 // today は今日の日付で、日付の候補に使う。暦に無い日付のときは、日付の候補を作らない。
 YoshinaResponse yoshina_session_handle_key(
-    YoshinaSession *session, YoshinaModel *model, uint16_t key_code, const char *text,
-    uint32_t modifiers, YoshinaDate today);
+    YoshinaSession *session, YoshinaModel *model, YoshinaContext *context, uint16_t key_code,
+    const char *text, uint32_t modifiers, YoshinaDate today);
 
-// 表示されている文字を確定して、直前の文を空にする。
+// 表示されている文字を確定して、確定した文字を context の後ろに足す。
 // 入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
-YoshinaResponse yoshina_session_commit(YoshinaSession *session);
+YoshinaResponse yoshina_session_commit(YoshinaSession *session, YoshinaContext *context);
 
 #endif

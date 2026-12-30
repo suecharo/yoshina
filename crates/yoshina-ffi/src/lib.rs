@@ -8,7 +8,7 @@ use std::path::Path;
 
 use yoshina_core::date::Date;
 use yoshina_core::model::NoModel;
-use yoshina_core::session::{Response, Session};
+use yoshina_core::session::{Context, Response, Session};
 use yoshina_zenz::Zenz;
 
 pub use keymap::key_event;
@@ -16,6 +16,11 @@ pub use keymap::key_event;
 /// 読み込んだ model。
 pub struct YoshinaModel {
     zenz: Zenz,
+}
+
+/// 直前の文。process に 1 つ作る。
+pub struct YoshinaContext {
+    context: Context,
 }
 
 /// 入力先 1 つぶんの入力の状態と、最後に返した文字。
@@ -212,6 +217,38 @@ pub unsafe extern "C" fn yoshina_model_free(model: *mut YoshinaModel) {
     }
 }
 
+/// 直前の文を作る。`yoshina_context_free` で消す。
+#[unsafe(no_mangle)]
+pub extern "C" fn yoshina_context_new() -> *mut YoshinaContext {
+    Box::into_raw(Box::new(YoshinaContext {
+        context: Context::new(),
+    }))
+}
+
+/// 直前の文を消す。
+///
+/// # Safety
+///
+/// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_context_free(context: *mut YoshinaContext) {
+    if !context.is_null() {
+        drop(unsafe { Box::from_raw(context) });
+    }
+}
+
+/// 直前の文を空にする。
+///
+/// # Safety
+///
+/// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_context_clear(context: *mut YoshinaContext) {
+    if let Some(context) = unsafe { context.as_mut() } {
+        context.context.clear();
+    }
+}
+
 /// 入力の状態を作る。`yoshina_session_free` で消す。
 #[unsafe(no_mangle)]
 pub extern "C" fn yoshina_session_new() -> *mut YoshinaSession {
@@ -233,17 +270,20 @@ pub unsafe extern "C" fn yoshina_session_free(session: *mut YoshinaSession) {
 /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` を使う。
 ///
 /// `model` が NULL のときは、読みをそのまま表記にする。
+/// `context` は直前の文で、変換に使い、確定した文字を後ろに足す。NULL のときは、直前の文が無いものとして変換する。
 /// `today` は今日の日付で、日付の候補に使う。暦に無い日付のときは、日付の候補を作らない。
 ///
 /// # Safety
 ///
 /// `session` は、NULL か、`yoshina_session_new` が返して、まだ消していない値である。
 /// `model` は、NULL か、`yoshina_model_load` が返して、まだ消していない値である。同じ `model` を、2 つの thread から同時に渡さない。
+/// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。同じ `context` を、2 つの thread から同時に渡さない。
 /// `text` は、NULL か、NUL で終わる文字列である。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yoshina_session_handle_key(
     session: *mut YoshinaSession,
     model: *mut YoshinaModel,
+    context: *mut YoshinaContext,
     key_code: u16,
     text: *const c_char,
     modifiers: u32,
@@ -261,24 +301,38 @@ pub unsafe extern "C" fn yoshina_session_handle_key(
     session
         .session
         .set_today(Date::new(today.year, today.month, today.day));
+    let mut no_context = Context::new();
+    let context = match unsafe { context.as_mut() } {
+        Some(context) => &mut context.context,
+        None => &mut no_context,
+    };
     let response = match unsafe { model.as_mut() } {
-        Some(model) => session.session.handle_key(event, &mut model.zenz),
-        None => session.session.handle_key(event, &mut NoModel),
+        Some(model) => session.session.handle_key(event, &mut model.zenz, context),
+        None => session.session.handle_key(event, &mut NoModel, context),
     };
     session.respond(response)
 }
 
-/// 表示されている文字を確定して、直前の文を空にする。
+/// 表示されている文字を確定して、確定した文字を `context` の後ろに足す。
 ///
 /// # Safety
 ///
 /// `session` は、NULL か、`yoshina_session_new` が返して、まだ消していない値である。
+/// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn yoshina_session_commit(session: *mut YoshinaSession) -> YoshinaResponse {
+pub unsafe extern "C" fn yoshina_session_commit(
+    session: *mut YoshinaSession,
+    context: *mut YoshinaContext,
+) -> YoshinaResponse {
     let Some(session) = (unsafe { session.as_mut() }) else {
         return empty_response();
     };
-    let response = session.session.commit();
+    let mut no_context = Context::new();
+    let context = match unsafe { context.as_mut() } {
+        Some(context) => &mut context.context,
+        None => &mut no_context,
+    };
+    let response = session.session.commit(context);
     session.respond(response)
 }
 
@@ -303,7 +357,11 @@ mod tests {
     const FLAG_COMMAND: u32 = 1 << 20;
 
     /// C の関数を呼ぶ test 用の包み。
-    struct Handle(*mut YoshinaSession);
+    /// 入力の状態と、直前の文の組。
+    struct Handle {
+        session: std::cell::Cell<*mut YoshinaSession>,
+        context: *mut YoshinaContext,
+    }
 
     /// 実際の model の file を読み込む、test 用の包み。
     struct LoadedModel(*mut YoshinaModel);
@@ -386,7 +444,19 @@ mod tests {
 
     impl Handle {
         fn new() -> Self {
-            Handle(yoshina_session_new())
+            Handle {
+                session: std::cell::Cell::new(yoshina_session_new()),
+                context: yoshina_context_new(),
+            }
+        }
+
+        fn session(&self) -> *mut YoshinaSession {
+            self.session.get()
+        }
+
+        /// 入力の状態を作り直す。macOS は、入力ソースが切り替わるたびに、入力の状態を作り直させる。
+        fn reopen(&self) {
+            unsafe { yoshina_session_free(self.session.replace(yoshina_session_new())) };
         }
 
         /// model を渡さずに、key を 1 つ処理する。
@@ -415,7 +485,15 @@ mod tests {
         ) -> Seen {
             let text = CString::new(text).unwrap();
             seen(unsafe {
-                yoshina_session_handle_key(self.0, model, key_code, text.as_ptr(), modifiers, today)
+                yoshina_session_handle_key(
+                    self.session(),
+                    model,
+                    self.context,
+                    key_code,
+                    text.as_ptr(),
+                    modifiers,
+                    today,
+                )
             })
         }
 
@@ -434,13 +512,18 @@ mod tests {
         }
 
         fn commit(&self) -> Seen {
-            seen(unsafe { yoshina_session_commit(self.0) })
+            seen(unsafe { yoshina_session_commit(self.session(), self.context) })
+        }
+
+        fn clear_context(&self) {
+            unsafe { yoshina_context_clear(self.context) };
         }
     }
 
     impl Drop for Handle {
         fn drop(&mut self) {
-            unsafe { yoshina_session_free(self.0) };
+            unsafe { yoshina_session_free(self.session()) };
+            unsafe { yoshina_context_free(self.context) };
         }
     }
 
@@ -575,12 +658,28 @@ mod tests {
         let handle = Handle::new();
         let no_model = std::ptr::null_mut();
         let null_text = unsafe {
-            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, std::ptr::null(), 0, NO_DATE)
+            yoshina_session_handle_key(
+                handle.session(),
+                no_model,
+                handle.context,
+                KEY_LETTER,
+                std::ptr::null(),
+                0,
+                NO_DATE,
+            )
         };
         assert_eq!(seen(null_text), passed());
         let invalid = [0xFFu8 as c_char, 0];
         let invalid_text = unsafe {
-            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, invalid.as_ptr(), 0, NO_DATE)
+            yoshina_session_handle_key(
+                handle.session(),
+                no_model,
+                handle.context,
+                KEY_LETTER,
+                invalid.as_ptr(),
+                0,
+                NO_DATE,
+            )
         };
         assert_eq!(seen(invalid_text), passed());
     }
@@ -604,16 +703,61 @@ mod tests {
     fn null_session_does_nothing() {
         let null = std::ptr::null_mut();
         let no_model = std::ptr::null_mut();
+        let no_context = std::ptr::null_mut();
         let text = CString::new("a").unwrap();
         assert_eq!(
             seen(unsafe {
-                yoshina_session_handle_key(null, no_model, KEY_LETTER, text.as_ptr(), 0, TODAY)
+                yoshina_session_handle_key(
+                    null,
+                    no_model,
+                    no_context,
+                    KEY_LETTER,
+                    text.as_ptr(),
+                    0,
+                    TODAY,
+                )
             }),
             passed()
         );
-        assert_eq!(seen(unsafe { yoshina_session_commit(null) }), passed());
+        assert_eq!(
+            seen(unsafe { yoshina_session_commit(null, no_context) }),
+            passed()
+        );
+        unsafe { yoshina_context_clear(no_context) };
+        unsafe { yoshina_context_free(no_context) };
         unsafe { yoshina_session_free(null) };
         unsafe { yoshina_model_free(no_model) };
+    }
+
+    #[test]
+    fn null_context_converts_without_the_committed_text() {
+        let model = LoadedModel::new();
+        let session = yoshina_session_new();
+        let no_context = std::ptr::null_mut();
+        let key = |key_code: u16, text: &str| {
+            let text = CString::new(text).unwrap();
+            seen(unsafe {
+                yoshina_session_handle_key(
+                    session,
+                    model.0,
+                    no_context,
+                    key_code,
+                    text.as_ptr(),
+                    0,
+                    NO_DATE,
+                )
+            })
+        };
+        for c in "atarasiigamennnituikasuru".chars() {
+            key(KEY_LETTER, &c.to_string());
+        }
+        key(KEY_SPACE, " ");
+        assert_eq!(key(KEY_RETURN, "\r"), committed("新しい画面に追加する"));
+        for c in "kinou".chars() {
+            key(KEY_LETTER, &c.to_string());
+        }
+        assert_eq!(key(KEY_SPACE, " "), converted("昨日"));
+        unsafe { yoshina_session_free(session) };
     }
 
     #[test]
@@ -643,6 +787,9 @@ mod tests {
             "yoshina_model_free",
             "yoshina_session_new",
             "yoshina_session_free",
+            "yoshina_context_new",
+            "yoshina_context_free",
+            "yoshina_context_clear",
             "yoshina_session_handle_key",
             "yoshina_session_commit",
         ] {
@@ -1015,9 +1162,15 @@ mod tests {
         );
         assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
 
-        // 入力先が変わると、直前の文は空になる。
+        // 入力ソースが切り替わって、入力の状態が作り直されても、直前の文は残る。
         handle.key(KEY_RETURN, "\r", 0);
         handle.commit();
+        handle.reopen();
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+
+        // 前面の app が変わると、直前の文は空になる。
+        handle.key(KEY_RETURN, "\r", 0);
+        handle.clear_context();
         assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
     }
 

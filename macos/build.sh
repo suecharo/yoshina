@@ -18,7 +18,13 @@ cp -R "$ROOT/macos/Resources/." "$APP/Contents/Resources/"
 VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 
-swiftc -O -o "$APP/Contents/MacOS/yoshina" "$ROOT"/macos/Sources/*.swift \
+# YOSHINA_TRACE=1 を付けると、調査用の記録を書く yoshina を build する。
+TRACE=()
+if [ -n "${YOSHINA_TRACE:-}" ]; then
+  TRACE=(-D YOSHINA_TRACE)
+fi
+
+swiftc -O ${TRACE[@]+"${TRACE[@]}"} -o "$APP/Contents/MacOS/yoshina" "$ROOT"/macos/Sources/*.swift \
   -import-objc-header "$ROOT/crates/yoshina-ffi/include/yoshina.h" \
   -Xlinker "$ROOT/target/release/libyoshina_ffi.a" \
   -framework Cocoa -framework InputMethodKit

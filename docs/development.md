@@ -54,6 +54,16 @@ Mac から消すときは、入力ソースから yoshina を外してから、`
 
 bundle を作るだけのときは、`macos/build.sh` を実行する。bundle は `target/macos/yoshina.app` にできる。
 
+## macOS が入力先を扱う順番を記録する
+
+macOS が、入力先の object を作る時、消す時、有効にする時、無効にする時と、前面の app が変わった時を、file に記録できる。入力ソースを切り替えたときの動きを調べるときに使う。
+
+```bash
+YOSHINA_TRACE=1 macos/install.sh
+```
+
+`YOSHINA_TRACE=1` を付けて入れた yoshina は、`~/Library/Logs/yoshina-trace.log` に記録を書く。調べ終わったら、`macos/install.sh` で入れ直して、記録の file を消す。
+
 ## ローマ字の表を確かめる
 
 ローマ字の表を直したときは、Mozc の repo の `src/data/preedit/romanji-hiragana.tsv` と比べる。Mozc の表と違う行があると、失敗する。

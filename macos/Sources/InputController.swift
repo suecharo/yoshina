@@ -2,7 +2,7 @@ import Carbon.HIToolbox
 import Cocoa
 import InputMethodKit
 
-/// yoshina の process に 1 つだけある model。
+/// yoshina の process に 1 つだけある、model と直前の文。
 enum Engine {
     /// 最初に読んだときに、model を読み込む。読み込めないときは nil で、変換は読みをそのまま表記にする。
     static let model: OpaquePointer? = {
@@ -13,18 +13,62 @@ enum Engine {
         }
         return model
     }()
+
+    /// 直前の文。macOS は、入力ソースが切り替わるたびに `YoshinaInputController` を作り直すので、
+    /// 入力先ごとに持つと、入力ソースを切り替えたときに消える。
+    static let context = yoshina_context_new()
+}
+
+/// 前面の app が変わったことを覚える。
+///
+/// 入力ソースが切り替わっている間は、key が yoshina に届かない。
+/// その間に前面の app が変わったことも、次の key のときに分かるようにする。
+enum FrontApp {
+    /// 最後に key を受け取った後に、前面の app が変わったか。
+    static var changed = false
+
+    static func observe() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            // yoshina が前面に来ても、ユーザーが別の app に移ったことにはならない。
+            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            changed = true
+            Trace.log("front-app \(app?.bundleIdentifier ?? "?")")
+        }
+    }
 }
 
 /// 入力先 1 つぶんの、key の受け取りと表示。
 ///
-/// macOS は、入力先ごとに 1 つ作る。key の動きは変換の本体が決める。
+/// macOS は、入力先ごとに 1 つ作り、入力ソースが切り替わるたびに作り直す。key の動きは変換の本体が決める。
 /// ここでは、key の値を変換の本体に渡し、返された文字を入力先に設定する。
 @objc(YoshinaInputController)
 final class YoshinaInputController: IMKInputController {
     private let session = yoshina_session_new()
 
+    override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
+        super.init(server: server, delegate: delegate, client: inputClient)
+        Trace.log("init \(name)")
+    }
+
     deinit {
+        Trace.log("deinit \(name)")
         yoshina_session_free(session)
+    }
+
+    /// 記録に書く、この入力先の名前。
+    private var name: String { "\(Unmanaged.passUnretained(self).toOpaque())" }
+
+    override func activateServer(_ sender: Any!) {
+        Trace.log("activate \(name)")
+        super.activateServer(sender)
+    }
+
+    override func inputControllerWillClose() {
+        Trace.log("will-close \(name)")
+        super.inputControllerWillClose()
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
@@ -35,10 +79,19 @@ final class YoshinaInputController: IMKInputController {
         guard let event, event.type == .keyDown, let client = sender as? (any IMKTextInput) else {
             return false
         }
+        if FrontApp.changed {
+            // 別の app に移った後の key なので、直前の文を空にする。
+            // 前面の app が変わったときではなく、次の key のときに空にする。
+            // 前の入力先が確定した文字が、直前の文に残らないようにするためである。
+            FrontApp.changed = false
+            yoshina_context_clear(Engine.context)
+            Trace.log("clear-context")
+        }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue
         let response = (event.characters ?? "").withCString { text in
             yoshina_session_handle_key(
-                session, Engine.model, event.keyCode, text, UInt32(truncatingIfNeeded: modifiers), Self.today())
+                session, Engine.model, Engine.context, event.keyCode, text,
+                UInt32(truncatingIfNeeded: modifiers), Self.today())
         }
         apply(response, to: client)
         return response.handled
@@ -55,14 +108,17 @@ final class YoshinaInputController: IMKInputController {
 
     /// 入力先の app が確定を求めるときに、macOS が呼ぶ。
     override func commitComposition(_ sender: Any!) {
+        Trace.log("commit-composition \(name)")
         guard let client = sender as? (any IMKTextInput) else { return }
-        apply(yoshina_session_commit(session), to: client)
+        apply(yoshina_session_commit(session, Engine.context), to: client)
     }
 
     /// 入力先が変わるときと、入力ソースが切り替わるときに、macOS が呼ぶ。
+    /// 表示されている文字を確定する。確定した文字は、直前の文に入る。
     override func deactivateServer(_ sender: Any!) {
+        Trace.log("deactivate \(name)")
         if let client = sender as? (any IMKTextInput) {
-            apply(yoshina_session_commit(session), to: client)
+            apply(yoshina_session_commit(session, Engine.context), to: client)
         }
         CandidateWindow.shared.hide()
         super.deactivateServer(sender)

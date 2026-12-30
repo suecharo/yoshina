@@ -17,6 +17,8 @@ final class CandidateListView: NSView {
     /// 表記と説明の間の幅。
     private static let descriptionGap: CGFloat = 16
     private static let horizontalPadding: CGFloat = 12
+    /// view の幅の下限。短い候補の一覧で、変換のたびに幅が変わらないようにする。
+    private static let minimumWidth: CGFloat = 200
     private static let verticalPadding: CGFloat = 4
     private static let rowPadding: CGFloat = 3
     private static let cornerRadius: CGFloat = 7
@@ -41,7 +43,7 @@ final class CandidateListView: NSView {
         }.max() ?? 0
         needsDisplay = true
         return NSSize(
-            width: ceil(widest) + Self.horizontalPadding * 2,
+            width: max(ceil(widest) + Self.horizontalPadding * 2, Self.minimumWidth),
             height: rowHeight * CGFloat(candidates.count) + Self.verticalPadding * 2)
     }
 

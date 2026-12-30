@@ -33,4 +33,5 @@ guard let server = IMKServer(name: connectionName, bundleIdentifier: Bundle.main
 _ = server
 // model は、最初の key を待たずに、起動のときに読み込む。
 _ = Engine.model
+FrontApp.observe()
 NSApplication.shared.run()

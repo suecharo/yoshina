@@ -151,6 +151,54 @@ impl Input {
     }
 }
 
+/// 直前の文。確定した表記を、確定した順につないだものの、末尾の部分である。
+///
+/// 入力の状態（`Session`）の外に持ち、key と一緒に渡す。
+/// 呼ぶ側が入力の状態を作り直しても、直前の文が残るようにするためである。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Context {
+    text: String,
+}
+
+impl Context {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// model に渡す文字。
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// 直前の文を空にする。前面の app が変わったときに呼ぶ。
+    ///
+    /// 別の app で作業した後に打つ文は、前に打った文の続きとは限らないためである。
+    pub fn clear(&mut self) {
+        self.text.clear();
+    }
+
+    /// 確定した文字を、後ろに足す。
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.text = context_tail(&self.text).to_owned();
+    }
+
+    /// 入力先の app に渡す key に合わせて、直前の文を変える。
+    ///
+    /// 入力先の cursor の左にある文字が、直前の文と合わなくなる key では、直前の文を空にする。
+    fn passed_to_app(&mut self, event: KeyEvent) {
+        let modifiers = event.modifiers;
+        let modified = modifiers.control || modifiers.option || modifiers.command;
+        match event.key {
+            Key::Backspace if !modified => {
+                self.text.pop();
+            }
+            Key::Enter | Key::Space if !modified => {}
+            _ => self.text.clear(),
+        }
+    }
+}
+
 /// 入力先 1 つぶんの入力の状態。
 #[derive(Debug, Clone, Default)]
 pub struct Session {
@@ -158,8 +206,6 @@ pub struct Session {
     composition: Composition,
     /// 変換中の表記と候補。入力中は `None` である。
     conversion: Option<Conversion>,
-    /// 直前の文。同じ入力先に確定した表記をつないだものの、末尾の部分である。
-    context: String,
     /// 今日の日付。日付の候補を作るときに使う。`None` のときは、日付の候補を作らない。
     today: Option<Date>,
 }
@@ -174,16 +220,23 @@ impl Session {
         self.today = today;
     }
 
-    /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` に読みを渡す。
-    pub fn handle_key(&mut self, event: KeyEvent, model: &mut dyn Model) -> Response {
+    /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` に、読みと直前の文を渡す。
+    ///
+    /// 確定した文字と、入力先の app に渡す key に合わせて、`context` を変える。
+    pub fn handle_key(
+        &mut self,
+        event: KeyEvent,
+        model: &mut dyn Model,
+        context: &mut Context,
+    ) -> Response {
         if event.modifiers.command {
-            self.passed_to_app(event);
+            context.passed_to_app(event);
             return self.response(false, String::new());
         }
         let input = Input::read(event);
 
         if self.conversion.is_some() {
-            return self.handle_converting(input, model);
+            return self.handle_converting(input, model, context);
         }
         if self.composition.is_empty() {
             return match input {
@@ -192,7 +245,7 @@ impl Session {
                     self.response(true, String::new())
                 }
                 _ => {
-                    self.passed_to_app(event);
+                    context.passed_to_app(event);
                     self.response(false, String::new())
                 }
             };
@@ -203,13 +256,13 @@ impl Session {
             Input::Char(c) => self.composition.insert(c),
             Input::Space => {
                 let reading = self.composition.reading();
-                let surface = convert(model, &self.context, &reading);
+                let surface = convert(model, context.as_str(), &reading);
                 self.conversion = Some(Conversion::new(&reading, &surface));
             }
             Input::Enter => {
                 commit = self.composition.committed();
                 self.composition.clear();
-                self.add_context(&commit);
+                context.push(&commit);
             }
             Input::Escape => self.composition.clear(),
             Input::Backspace => self.composition.backspace(),
@@ -226,24 +279,29 @@ impl Session {
     }
 
     /// 変換中の key を処理する。
-    fn handle_converting(&mut self, input: Input, model: &mut dyn Model) -> Response {
+    fn handle_converting(
+        &mut self,
+        input: Input,
+        model: &mut dyn Model,
+        context: &mut Context,
+    ) -> Response {
         let mut commit = String::new();
         match input {
-            Input::Enter => commit = self.commit_conversion(),
+            Input::Enter => commit = self.commit_conversion(context),
             Input::Escape | Input::Backspace => self.conversion = None,
             Input::Char(c) => {
-                commit = self.commit_conversion();
+                commit = self.commit_conversion(context);
                 self.composition.insert(c);
             }
-            Input::Space | Input::Down => self.select_candidate(model, true),
-            Input::ShiftSpace | Input::Up => self.select_candidate(model, false),
+            Input::Space | Input::Down => self.select_candidate(model, context, true),
+            Input::ShiftSpace | Input::Up => self.select_candidate(model, context, false),
             Input::Left | Input::Right => {
                 if let Some(conversion) = &mut self.conversion {
                     conversion.move_focus(input == Input::Right);
                 }
             }
             Input::ShiftLeft | Input::ShiftRight => {
-                self.resize_segment(model, input == Input::ShiftRight);
+                self.resize_segment(model, context, input == Input::ShiftRight);
             }
             Input::Other => {}
         }
@@ -254,14 +312,14 @@ impl Session {
     ///
     /// 候補は、左にある表記を直前の文の後ろに足して作る。
     /// 末尾の候補の次は、先頭の候補である。先頭の候補の前は、末尾の候補である。
-    fn select_candidate(&mut self, model: &mut dyn Model, forward: bool) {
+    fn select_candidate(&mut self, model: &mut dyn Model, context: &Context, forward: bool) {
         let today = self.today;
         let Some(conversion) = &mut self.conversion else {
             return;
         };
         let left = format!(
             "{}{}",
-            self.context,
+            context.as_str(),
             conversion.surface_before(conversion.focus)
         );
         let segment = &mut conversion.segments[conversion.focus];
@@ -288,7 +346,7 @@ impl Session {
     ///
     /// 選ばれている文節と、右にある文節を変換し直す。左にある文節は変えない。
     /// 読みが 1 文字の文節は短くならず、末尾の文節は長くならない。
-    fn resize_segment(&mut self, model: &mut dyn Model, longer: bool) {
+    fn resize_segment(&mut self, model: &mut dyn Model, context: &Context, longer: bool) {
         let Some(conversion) = &mut self.conversion else {
             return;
         };
@@ -313,7 +371,7 @@ impl Session {
             .nth(length)
             .map_or(rest.len(), |(at, _)| at);
         let (head, tail) = rest.split_at(split);
-        let left = format!("{}{}", self.context, conversion.surface_before(focus));
+        let left = format!("{}{}", context.as_str(), conversion.surface_before(focus));
         let head_surface = convert(model, &left, head);
         // 長さを変えた文節は、1 つの文節のままにする。右に残った読みは、文節に分け直す。
         let tail_segments = if tail.is_empty() {
@@ -330,46 +388,28 @@ impl Session {
     }
 
     /// 変換中の表記を確定して、読みを空にする。確定した表記を返す。
-    fn commit_conversion(&mut self) -> String {
+    fn commit_conversion(&mut self, context: &mut Context) -> String {
         let surface = match self.conversion.take() {
             Some(conversion) => conversion.surface(),
             None => String::new(),
         };
         self.composition.clear();
-        self.add_context(&surface);
+        context.push(&surface);
         surface
     }
 
-    /// 表示されている文字を確定して、直前の文を空にする。入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
-    pub fn commit(&mut self) -> Response {
+    /// 表示されている文字を確定する。入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
+    ///
+    /// 直前の文は残して、確定した文字を後ろに足す。
+    /// 入力ソースを切り替えながら打った文で、切り替える前の語を変換に使うためである。
+    pub fn commit(&mut self, context: &mut Context) -> Response {
         let commit = match self.conversion.take() {
             Some(conversion) => conversion.surface(),
             None => self.composition.committed(),
         };
         self.composition.clear();
-        self.context.clear();
+        context.push(&commit);
         self.response(true, commit)
-    }
-
-    /// 確定した文字を、直前の文の後ろに足す。
-    fn add_context(&mut self, text: &str) {
-        self.context.push_str(text);
-        self.context = context_tail(&self.context).to_owned();
-    }
-
-    /// 入力先の app に渡す key に合わせて、直前の文を変える。
-    ///
-    /// 入力先の cursor の左にある文字が、直前の文と合わなくなる key では、直前の文を空にする。
-    fn passed_to_app(&mut self, event: KeyEvent) {
-        let modifiers = event.modifiers;
-        let modified = modifiers.control || modifiers.option || modifiers.command;
-        match event.key {
-            Key::Backspace if !modified => {
-                self.context.pop();
-            }
-            Key::Enter | Key::Space if !modified => {}
-            _ => self.context.clear(),
-        }
     }
 
     fn response(&self, handled: bool, commit: String) -> Response {
@@ -431,6 +471,36 @@ mod tests {
         Key::Other,
     ];
 
+    /// 入力の状態と、直前の文の組。
+    #[derive(Default)]
+    struct Typing {
+        session: Session,
+        context: Context,
+    }
+
+    impl Typing {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn handle_key(&mut self, event: KeyEvent, model: &mut dyn Model) -> Response {
+            self.session.handle_key(event, model, &mut self.context)
+        }
+
+        fn commit(&mut self) -> Response {
+            self.session.commit(&mut self.context)
+        }
+
+        fn set_today(&mut self, today: Option<Date>) {
+            self.session.set_today(today);
+        }
+
+        /// 入力の状態を作り直す。入力ソースを切り替えて戻したときに、呼ぶ側が行う。
+        fn reopen(&mut self) {
+            self.session = Session::new();
+        }
+    }
+
     /// 読みをカタカナにして返す test 用の model。
     fn katakana() -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
         Fake::new(|_, reading| Ok(to_katakana(reading)))
@@ -444,15 +514,15 @@ mod tests {
     }
 
     /// 読みをそのまま返す model で、key を 1 つ処理する。
-    fn send(session: &mut Session, event: KeyEvent) -> Response {
+    fn send(session: &mut Typing, event: KeyEvent) -> Response {
         session.handle_key(event, &mut NoModel)
     }
 
-    fn press(session: &mut Session, key: Key) -> Response {
+    fn press(session: &mut Typing, key: Key) -> Response {
         send(session, KeyEvent::plain(key))
     }
 
-    fn type_keys(session: &mut Session, keys: &str) -> Response {
+    fn type_keys(session: &mut Typing, keys: &str) -> Response {
         let mut last = Response::default();
         for c in keys.chars() {
             last = press(session, Key::Char(c));
@@ -460,8 +530,8 @@ mod tests {
         last
     }
 
-    fn typed(keys: &str) -> Session {
-        let mut session = Session::new();
+    fn typed(keys: &str) -> Typing {
+        let mut session = Typing::new();
         type_keys(&mut session, keys);
         session
     }
@@ -525,7 +595,7 @@ mod tests {
 
     #[test]
     fn empty_reading_passes_special_keys_to_the_app() {
-        let mut session = Session::new();
+        let mut session = Typing::new();
         for key in SPECIAL_KEYS {
             assert_eq!(press(&mut session, key), Response::default(), "{key:?}");
         }
@@ -533,16 +603,16 @@ mod tests {
 
     #[test]
     fn empty_reading_starts_with_letters_digits_and_symbols() {
-        assert_eq!(type_keys(&mut Session::new(), "k"), shown("ｋ", 1));
-        assert_eq!(type_keys(&mut Session::new(), "1"), shown("１", 1));
-        assert_eq!(type_keys(&mut Session::new(), ","), shown("、", 1));
-        assert_eq!(type_keys(&mut Session::new(), "("), shown("（", 1));
-        assert_eq!(type_keys(&mut Session::new(), "S"), shown("S", 1));
+        assert_eq!(type_keys(&mut Typing::new(), "k"), shown("ｋ", 1));
+        assert_eq!(type_keys(&mut Typing::new(), "1"), shown("１", 1));
+        assert_eq!(type_keys(&mut Typing::new(), ","), shown("、", 1));
+        assert_eq!(type_keys(&mut Typing::new(), "("), shown("（", 1));
+        assert_eq!(type_keys(&mut Typing::new(), "S"), shown("S", 1));
     }
 
     #[test]
     fn letters_become_underlined_hiragana() {
-        assert_eq!(type_keys(&mut Session::new(), "kyou"), shown("きょう", 3));
+        assert_eq!(type_keys(&mut Typing::new(), "kyou"), shown("きょう", 3));
     }
 
     #[test]
@@ -612,7 +682,7 @@ mod tests {
 
     #[test]
     fn modified_keys_pass_to_the_app_when_the_reading_is_empty() {
-        let mut session = Session::new();
+        let mut session = Typing::new();
         for event in [
             with(Key::Char('h'), |m| m.control = true),
             with(Key::Char('a'), |m| m.option = true),
@@ -628,7 +698,7 @@ mod tests {
 
     #[test]
     fn command_keys_always_pass_to_the_app() {
-        let mut session = Session::new();
+        let mut session = Typing::new();
         let event = with(Key::Char('v'), |m| m.command = true);
         assert_eq!(send(&mut session, event), Response::default());
 
@@ -655,7 +725,7 @@ mod tests {
 
     #[test]
     fn shifted_letters_are_typed_halfwidth() {
-        let mut session = Session::new();
+        let mut session = Typing::new();
         // shift を押しながら打った英字と記号は、大文字と記号の文字として届く。
         for c in "PCwo".chars() {
             let event = with(Key::Char(c), |m| m.shift = c.is_ascii_uppercase());
@@ -743,7 +813,7 @@ mod tests {
 
     #[test]
     fn digits_and_marks_are_shown_and_committed_fullwidth() {
-        let mut session = Session::new();
+        let mut session = Typing::new();
         assert_eq!(type_keys(&mut session, "3."), shown("３．", 2));
         assert_eq!(type_keys(&mut session, "5"), shown("３．５", 3));
         assert_eq!(press(&mut session, Key::Enter), committed("３．５"));
@@ -839,7 +909,7 @@ mod tests {
 
     #[test]
     fn space_on_an_empty_reading_passes_to_the_app() {
-        let mut session = Session::new();
+        let mut session = Typing::new();
         let mut model = katakana();
         let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
         assert_eq!(response, Response::default());
@@ -856,7 +926,7 @@ mod tests {
     }
 
     /// 「きょう」を打って、カタカナにする model で変換した状態。
-    fn converting() -> Session {
+    fn converting() -> Typing {
         let mut session = typed("kyou");
         assert_eq!(
             session.handle_key(KeyEvent::plain(Key::Space), &mut katakana()),
@@ -976,7 +1046,7 @@ mod tests {
     }
 
     /// 「きのう」を打って、「昨日」に変換した状態。
-    fn kinou() -> Session {
+    fn kinou() -> Typing {
         let mut session = typed("kinou");
         let mut model = kinou_model();
         assert_eq!(
@@ -988,11 +1058,11 @@ mod tests {
         session
     }
 
-    fn next(session: &mut Session) -> Response {
+    fn next(session: &mut Typing) -> Response {
         session.handle_key(KeyEvent::plain(Key::Space), &mut kinou_model())
     }
 
-    fn previous(session: &mut Session) -> Response {
+    fn previous(session: &mut Typing) -> Response {
         session.handle_key(with(Key::Space, |m| m.shift = true), &mut kinou_model())
     }
 
@@ -1252,7 +1322,7 @@ mod tests {
     }
 
     /// 「あたらしいきかくのしりょう」を打って、3 つの文節に変換した状態。
-    fn kikaku() -> Session {
+    fn kikaku() -> Typing {
         let mut session = typed("atarasiikikakunosiryou");
         let mut model = kikaku_model();
         assert_eq!(
@@ -1396,7 +1466,7 @@ mod tests {
     ];
 
     /// 「きょうはいしゃにいく」を打って、「今日歯医者に|行く」に変換した状態。
-    fn isha() -> Session {
+    fn isha() -> Typing {
         let mut session = typed("kyouhaishaniiku");
         assert_eq!(
             session.handle_key(KeyEvent::plain(Key::Space), &mut words(ISHA)),
@@ -1689,7 +1759,7 @@ mod tests {
     }
 
     /// 読みを打って、space で変換する。model が受け取った直前の文を返す。
-    fn context_seen(session: &mut Session, keys: &str) -> String {
+    fn context_seen(session: &mut Typing, keys: &str) -> String {
         type_keys(session, keys);
         let mut model = katakana();
         session.handle_key(KeyEvent::plain(Key::Space), &mut model);
@@ -1700,8 +1770,8 @@ mod tests {
     }
 
     /// 「きのうの」「かいぎで」を、変換して確定した状態。
-    fn with_context() -> Session {
-        let mut session = Session::new();
+    fn with_context() -> Typing {
+        let mut session = Typing::new();
         let mut model = words(&[("きのうの", "昨日の"), ("かいぎで", "会議で")]);
         type_keys(&mut session, "kinouno");
         session.handle_key(KeyEvent::plain(Key::Space), &mut model);
@@ -1716,7 +1786,7 @@ mod tests {
 
     #[test]
     fn context_is_empty_at_first() {
-        assert_eq!(context_seen(&mut Session::new(), "ka"), "");
+        assert_eq!(context_seen(&mut Typing::new(), "ka"), "");
     }
 
     #[test]
@@ -1733,7 +1803,7 @@ mod tests {
 
     #[test]
     fn context_keeps_only_the_last_characters() {
-        let mut session = Session::new();
+        let mut session = Typing::new();
         for _ in 0..CONTEXT_CHARS {
             type_keys(&mut session, "a");
             press(&mut session, Key::Enter);
@@ -1835,22 +1905,103 @@ mod tests {
     }
 
     #[test]
-    fn commit_empties_the_context() {
+    fn commit_keeps_the_context() {
         let mut session = with_context();
+        assert_eq!(session.commit(), shown("", 0));
+        assert_eq!(context_seen(&mut session, "ka"), "昨日の会議で");
+        // 続けて呼ばれても、直前の文は変わらない。
         session.commit();
-        assert_eq!(context_seen(&mut session, "ka"), "");
-
-        // 入力中に呼ばれて確定した読みも、直前の文に入らない。
-        let mut session = with_context();
-        type_keys(&mut session, "ki");
-        assert_eq!(session.commit().commit, "き");
-        assert_eq!(context_seen(&mut session, "ka"), "");
+        session.commit();
+        assert_eq!(context_seen(&mut session, "ka"), "昨日の会議で");
     }
 
     #[test]
-    fn sessions_do_not_share_the_context() {
-        let mut first = with_context();
+    fn commit_adds_the_committed_text_to_the_context() {
+        // 入力中に呼ばれて確定した読みは、直前の文に入る。
+        let mut session = with_context();
+        type_keys(&mut session, "ki");
+        assert_eq!(session.commit().commit, "き");
+        assert_eq!(context_seen(&mut session, "ka"), "昨日の会議でき");
+
+        // 変換中に呼ばれて確定した表記も、直前の文に入る。
+        let mut session = with_context();
+        type_keys(&mut session, "ki");
+        session.handle_key(KeyEvent::plain(Key::Space), &mut katakana());
+        assert_eq!(session.commit().commit, "キ");
+        assert_eq!(context_seen(&mut session, "ka"), "昨日の会議でキ");
+    }
+
+    #[test]
+    fn commit_keeps_only_the_last_characters_of_the_context() {
+        let mut session = Typing::new();
+        for _ in 0..CONTEXT_CHARS + 3 {
+            type_keys(&mut session, "a");
+            session.commit();
+        }
+        assert_eq!(context_seen(&mut session, "ki"), "あ".repeat(CONTEXT_CHARS));
+    }
+
+    #[test]
+    fn clear_context_empties_the_context() {
+        let mut session = with_context();
+        session.context.clear();
+        assert_eq!(context_seen(&mut session, "ka"), "");
+        // 空にした後に確定した文字は、直前の文に入る。
+        type_keys(&mut session, "ki");
+        press(&mut session, Key::Enter);
+        assert_eq!(context_seen(&mut session, "ka"), "き");
+    }
+
+    #[test]
+    fn clear_context_keeps_the_reading_and_the_conversion() {
+        // 入力中に呼ばれても、読みは変わらない。
+        let mut session = with_context();
+        type_keys(&mut session, "ki");
+        session.context.clear();
+        assert_eq!(press(&mut session, Key::Enter), committed("き"));
+
+        // 変換中に呼ばれても、表記は変わらない。
+        let mut session = with_context();
+        type_keys(&mut session, "ki");
+        session.handle_key(KeyEvent::plain(Key::Space), &mut katakana());
+        session.context.clear();
+        assert_eq!(press(&mut session, Key::Enter), committed("キ"));
+        assert_eq!(context_seen(&mut session, "ka"), "キ");
+    }
+
+    #[test]
+    fn context_stays_when_the_session_is_made_again() {
+        // 入力ソースを切り替えて戻すと、入力の状態は作り直される。直前の文は残る。
+        let mut session = with_context();
+        session.commit();
+        session.reopen();
+        assert_eq!(context_seen(&mut session, "ka"), "昨日の会議で");
+
+        // 入力中に切り替えて確定した読みも、作り直した後の直前の文に入っている。
+        type_keys(&mut session, "ki");
+        assert_eq!(session.commit().commit, "き");
+        session.reopen();
+        assert_eq!(context_seen(&mut session, "ka"), "昨日の会議でき");
+    }
+
+    #[test]
+    fn sessions_given_the_same_context_share_the_committed_text() {
+        let mut context = Context::new();
+        let mut first = Session::new();
         let mut second = Session::new();
+        first.handle_key(KeyEvent::plain(Key::Char('a')), &mut NoModel, &mut context);
+        first.handle_key(KeyEvent::plain(Key::Enter), &mut NoModel, &mut context);
+
+        let mut model = katakana();
+        second.handle_key(KeyEvent::plain(Key::Char('i')), &mut model, &mut context);
+        second.handle_key(KeyEvent::plain(Key::Space), &mut model, &mut context);
+        assert_eq!(model.calls, [("あ".to_owned(), "い".to_owned())]);
+    }
+
+    #[test]
+    fn separate_contexts_do_not_share_the_committed_text() {
+        let mut first = with_context();
+        let mut second = Typing::new();
         assert_eq!(context_seen(&mut second, "ka"), "");
         assert_eq!(context_seen(&mut first, "ka"), "昨日の会議で");
     }
@@ -1860,7 +2011,7 @@ mod tests {
         fn any_keys_keep_the_response_consistent(
             events in proptest::collection::vec(any_event(), 0..80)
         ) {
-            let mut session = Session::new();
+            let mut session = Typing::new();
             // 「か」「き」を漢字にして、文節が 2 つ以上できるようにする。
             let mut model = words(&[("か", "火"), ("き", "木")]).listing(&["一", "二", "三"]);
             let mut before = Response::default();
@@ -1927,14 +2078,26 @@ mod tests {
 
         #[test]
         fn any_keys_pass_only_the_last_committed_characters_as_the_context(
-            events in proptest::collection::vec(any_event(), 0..80)
+            events in proptest::collection::vec(proptest::option::weighted(0.9, any_event()), 0..80)
         ) {
-            let mut session = Session::new();
+            let mut session = Typing::new();
             let mut model = katakana();
             let mut committed = String::new();
-            for event in events {
-                let response = session.handle_key(event, &mut model);
+            for (index, event) in events.into_iter().enumerate() {
+                // `None` は、入力ソースが切り替わるときである。表示されている文字を確定して、入力の状態を作り直す。
+                let response = match event {
+                    Some(event) => session.handle_key(event, &mut model),
+                    None => {
+                        let response = session.commit();
+                        session.reopen();
+                        response
+                    }
+                };
                 committed.push_str(&response.commit);
+                if index % 17 == 16 {
+                    // 前面の app が変わったときである。
+                    session.context.clear();
+                }
             }
             for (context, reading) in &model.calls {
                 prop_assert!(context.chars().count() <= CONTEXT_CHARS);
@@ -1950,7 +2113,7 @@ mod tests {
             keys in "[akstnie]{1,16}",
             operations in proptest::collection::vec(0usize..6, 0..24),
         ) {
-            let mut session = Session::new();
+            let mut session = Typing::new();
             let mut model = words(&[("か", "火"), ("き", "木"), ("た", "田")]).listing(&["一", "二"]);
             let reading = type_keys(&mut session, &keys);
             session.handle_key(KeyEvent::plain(Key::Space), &mut model);
@@ -1970,14 +2133,13 @@ mod tests {
                 prop_assert!(response.selected.is_some());
             }
             // model に渡す読みは、打った読みの一部である。
-            let whole = session.composition.reading();
+            let whole = session.session.composition.reading();
             for (_, part) in &model.calls[read_before..] {
                 prop_assert!(!part.is_empty());
                 prop_assert!(whole.contains(part.as_str()));
             }
             // 文節の読みをつなぐと、打った読みになる。
-            let joined: String = session
-                .conversion
+            let joined: String = session.session.conversion
                 .as_ref()
                 .expect("変換中でない")
                 .segments
@@ -2022,7 +2184,7 @@ mod tests {
 
         #[test]
         fn enter_commits_what_was_shown_when_nothing_is_pending(keys in "[a-z]{0,20}") {
-            let mut session = Session::new();
+            let mut session = Typing::new();
             let shown = type_keys(&mut session, &keys).preedit;
             let committed = press(&mut session, Key::Enter).commit;
             if !shown.chars().any(|c| ('ａ'..='ｚ').contains(&c)) {
