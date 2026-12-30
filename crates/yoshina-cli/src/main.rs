@@ -10,7 +10,9 @@ use yoshina_core::candidate::{candidate_list, push_typed_reading};
 use yoshina_core::convert::{candidates, convert};
 use yoshina_core::date::Date;
 use yoshina_core::english::add_english;
+use yoshina_core::records::{Counts, chosen_segments, count, replays};
 use yoshina_core::segment::segments;
+use yoshina_core::store::{Record, Store, learning_dir};
 use yoshina_core::typo::corrected;
 use yoshina_zenz::Zenz;
 
@@ -30,6 +32,11 @@ const USAGE: &str = "\
   yoshina [--model <GGUF の file>] eval pairs [--candidates <数>]
       標準入力の 1 行を 1 件として読み、eval ajimee と同じ値を表示する。
       1 行は、直前の文、読み、正解の表記を tab で区切る。正解の表記は 2 つ以上書ける。
+  yoshina [--model <GGUF の file>] eval records [--since <YYYY-MM-DD>] [--replay] [--outputs]
+      学習の data を置く dir の確定の記録から、ユーザーが、変換で表示された表記をどう扱ったかを数える。
+      --since を付けると、その日（協定世界時）より後の記録だけを数える。
+      --replay を付けると、記録の直前の文と読みを、今の変換で変換して、確定した表記と同じになる確定を数える。
+      --outputs を付けると、選び直した文節と、今の変換が確定した表記と違う確定の、読みと表記も表示する。
   yoshina [--model <GGUF の file>] generate [--max-new <token の数>]
       標準入力の 1 行を 1 つの prompt として読み、表記、対数確率の合計、token の数、時間（ms）を tab で区切って表示する。
 ";
@@ -170,6 +177,36 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
                 return Err(USAGE.to_owned());
             }
             evaluate(&mut load()?, read_pairs()?, false, count)
+        }
+        ["eval", "records", ..] => {
+            let mut rest = args[2..].to_vec();
+            let since = take_option(&mut rest, "--since")?;
+            if since
+                .as_deref()
+                .is_some_and(|date| parse_date(date).is_none())
+            {
+                return Err(format!("--since の値が日付でない\n\n{USAGE}"));
+            }
+            let replay = take_flag(&mut rest, "--replay");
+            let outputs = take_flag(&mut rest, "--outputs");
+            if !rest.is_empty() {
+                return Err(USAGE.to_owned());
+            }
+            let store = Store::open(&learning_dir()).map_err(|error| error.to_string())?;
+            let mut records = Vec::new();
+            let lines = store.load_records(since.as_deref(), |record| records.push(record));
+            println!("確定の記録の行: {lines}");
+            print_counts(&count(&records));
+            if outputs {
+                println!("選び直した文節（回数、読み、変換で表示した表記、確定した表記）:");
+                for (times, reading, shown, confirmed) in chosen_segments(&records) {
+                    println!("{times}\t{reading}\t{shown}\t{confirmed}");
+                }
+            }
+            if replay {
+                replay_records(&mut load()?, &records, outputs)?;
+            }
+            Ok(())
         }
         ["generate", ..] => {
             let mut rest = args[1..].to_vec();
@@ -315,6 +352,123 @@ fn evaluate(
             lengths[lengths.len() - 1]
         );
         println!("候補の一覧を作る時間: {}", summarize(&mut list_times));
+    }
+    Ok(())
+}
+
+/// `part` と、`whole` に対する割合を、文字列にする。
+fn share(part: usize, whole: usize) -> String {
+    if whole == 0 {
+        format!("{part}")
+    } else {
+        format!("{part} ({:.1}%)", part as f64 / whole as f64 * 100.0)
+    }
+}
+
+/// 確定の記録を数えた値を表示する。読みと表記は表示しない。
+fn print_counts(counts: &Counts) {
+    println!("確定: {}", counts.commits + counts.predicted);
+    println!("変換して確定した: {}", counts.converted);
+    println!(
+        "  変換で表示した表記のまま確定した: {}",
+        share(counts.kept, counts.converted)
+    );
+    println!(
+        "  候補から選び直して確定した: {}",
+        share(counts.chosen, counts.converted)
+    );
+    println!(
+        "  確定の直後に文字を消した: {}（表記の全体を消した: {}）",
+        share(counts.erased_converted, counts.converted),
+        counts.erased_converted_whole
+    );
+    println!("変換して確定した文節: {}", counts.segments);
+    println!(
+        "  変換で表示した表記のまま確定した: {}",
+        share(counts.kept_segments, counts.segments)
+    );
+    println!(
+        "  候補から選び直した: {}",
+        share(counts.chosen_segments, counts.segments)
+    );
+    println!("学習が表記を替えた文節: {}", counts.learned_segments);
+    println!(
+        "  替えた表記のまま確定した: {}",
+        share(counts.learned_kept, counts.learned_segments)
+    );
+    println!(
+        "  model が作った表記に戻した: {}",
+        share(counts.learned_reverted, counts.learned_segments)
+    );
+    println!(
+        "  ほかの表記を選んだ: {}",
+        share(counts.learned_other, counts.learned_segments)
+    );
+    println!(
+        "変換せずに確定した: {}（直後に文字を消した: {}）",
+        counts.plain, counts.erased_plain
+    );
+    println!(
+        "予測の候補を選んで確定した: {}（直後に文字を消した: {}）",
+        counts.predicted, counts.erased_predicted
+    );
+    println!(
+        "入力先の app から読んだ文字を、直前の文にした確定: {}",
+        counts.read
+    );
+}
+
+/// 確定の記録の直前の文と読みを、今の変換で変換して、確定した表記と同じになる確定を数える。
+///
+/// 学習で覚えた内容は使わない。`outputs` が真のときは、今の変換が確定した表記と違う確定の、読みと表記も表示する。
+fn replay_records(zenz: &mut Zenz, records: &[Record], outputs: bool) -> Result<(), String> {
+    let (replays, unknown) = replays(records);
+    println!(
+        "今の変換で測り直した確定: {}（直前の文が記録に無い確定 {unknown} を除く）",
+        replays.len()
+    );
+    if replays.is_empty() {
+        return Ok(());
+    }
+    let total = replays.len();
+    let (mut then, mut now, mut fixed, mut broken) = (0, 0, 0, 0);
+    let mut times = Vec::with_capacity(total);
+    let mut different = Vec::new();
+    for replay in &replays {
+        // Mac に入れた yoshina は、変換の前に、打ち間違いの読みを直す。
+        let reading = corrected(&replay.reading);
+        let started = Instant::now();
+        let surface = convert(zenz, &replay.context, &reading);
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        let matched_then = replay.model == replay.confirmed;
+        let matched_now = surface == replay.confirmed;
+        then += usize::from(matched_then);
+        now += usize::from(matched_now);
+        fixed += usize::from(!matched_then && matched_now);
+        broken += usize::from(matched_then && !matched_now);
+        if !matched_now {
+            different.push((replay, surface));
+        }
+    }
+    println!(
+        "  記録のときに model が作った表記が、確定した表記と同じ: {}",
+        share(then, total)
+    );
+    println!(
+        "  今の変換の表記が、確定した表記と同じ: {}",
+        share(now, total)
+    );
+    println!("  記録のときは違い、今は同じ: {fixed}");
+    println!("  記録のときは同じで、今は違う: {broken}");
+    println!("1 件の時間: {}", summarize(&mut times));
+    if outputs {
+        println!("今の変換が、確定した表記と違う確定（直前の文、読み、今の表記、確定した表記）:");
+        for (replay, surface) in different {
+            println!(
+                "{}\t{}\t{surface}\t{}",
+                replay.context, replay.reading, replay.confirmed
+            );
+        }
     }
     Ok(())
 }

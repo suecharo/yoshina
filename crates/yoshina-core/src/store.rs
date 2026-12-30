@@ -31,6 +31,42 @@ pub struct RecordSegment<'a> {
     pub confirmed: &'a str,
 }
 
+/// 確定の記録から読んだ、1 つの文節。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedSegment {
+    pub reading: String,
+    /// model が作った表記。変換せずに確定したときは空である。
+    pub model: String,
+    /// 変換で表示した表記。変換せずに確定したときは空である。
+    pub shown: String,
+    /// 確定した表記。
+    pub confirmed: String,
+}
+
+/// 確定の記録の 1 行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// 確定。予測の候補を選んだ確定は入らない。
+    Commit {
+        time: u64,
+        /// 確定した表記をつないだ文字。
+        context: String,
+        segments: Vec<CommittedSegment>,
+    },
+    /// 直前の確定の末尾の `count` 文字を、ユーザーが消した。
+    Erased { time: u64, count: usize },
+    /// 次の行の確定で、入力先の app から読んだ `count` 文字を、直前の文として model に渡した。
+    Read { time: u64, count: usize },
+    /// 予測の候補を選んだ確定。`typed` は、候補を選んだときに表示していた読みである。
+    Predicted {
+        time: u64,
+        context: String,
+        typed: String,
+        reading: String,
+        surface: String,
+    },
+}
+
 /// 予測の候補の file の 1 行。読みと表記の組を、`count` 回確定したことを表す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PredictionLine<'a> {
@@ -267,6 +303,35 @@ impl Store {
         self.replace(PREDICTIONS_FILE, &text)
     }
 
+    /// 確定の記録の file を、日の古い順に読み、1 行ごとに `each` に渡す。file にあった行の数を返す。
+    ///
+    /// `since` は `YYYY-MM-DD` の形の日で、渡すと、その日より前の日の file を読まない。読めない行は渡さない。
+    pub fn load_records(&self, since: Option<&str>, mut each: impl FnMut(Record)) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        // 日付の名前は、文字の順が、日の順である。
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| is_record_name(name) && since.is_none_or(|since| name.as_str() >= since))
+            .collect();
+        names.sort();
+        let mut lines = 0;
+        for name in names {
+            let Ok(file) = fs::File::open(self.dir.join(name)) else {
+                continue;
+            };
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                lines += 1;
+                if let Some(record) = parse_record(&line) {
+                    each(record);
+                }
+            }
+        }
+        lines
+    }
+
     /// `now` から 1 年より前の日の、確定の記録の file を消す。
     pub fn remove_old_records(&self, now: u64) {
         let oldest = record_name(now.saturating_sub(KEEP_SECONDS));
@@ -279,19 +344,63 @@ impl Store {
                 continue;
             };
             // 名前が日付の file だけを消す。日付の名前は、文字の順が、日の順である。
-            let is_record = name.len() == oldest.len()
-                && name.ends_with(RECORD_SUFFIX)
-                && name.bytes().take(10).enumerate().all(|(at, byte)| {
-                    if at == 4 || at == 7 {
-                        byte == b'-'
-                    } else {
-                        byte.is_ascii_digit()
-                    }
-                });
-            if is_record && name < oldest.as_str() {
+            if is_record_name(name) && name < oldest.as_str() {
                 let _ = fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+/// 確定の記録の file の名前か。`YYYY-MM-DD` の形の日付に、`RECORD_SUFFIX` が付いた名前である。
+fn is_record_name(name: &str) -> bool {
+    name.len() == 10 + RECORD_SUFFIX.len()
+        && name.ends_with(RECORD_SUFFIX)
+        && name.bytes().take(10).enumerate().all(|(at, byte)| {
+            if at == 4 || at == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+}
+
+/// 確定の記録の 1 行を読む。読めない行は `None` を返す。
+fn parse_record(line: &str) -> Option<Record> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    let time = fields.get(1)?.parse().ok()?;
+    match (fields[0], &fields[2..]) {
+        ("C", [context, segments @ ..]) if !segments.is_empty() => {
+            let (segments, rest) = segments.as_chunks::<4>();
+            rest.is_empty().then(|| Record::Commit {
+                time,
+                context: (*context).to_owned(),
+                segments: segments
+                    .iter()
+                    .map(|[reading, model, shown, confirmed]| CommittedSegment {
+                        reading: (*reading).to_owned(),
+                        model: (*model).to_owned(),
+                        shown: (*shown).to_owned(),
+                        confirmed: (*confirmed).to_owned(),
+                    })
+                    .collect(),
+            })
+        }
+        ("X", [count]) => Some(Record::Erased {
+            time,
+            count: count.parse().ok()?,
+        }),
+        ("L", [count]) => Some(Record::Read {
+            time,
+            count: count.parse().ok()?,
+        }),
+        ("P", [context, typed, reading, surface]) => Some(Record::Predicted {
+            time,
+            context: (*context).to_owned(),
+            typed: (*typed).to_owned(),
+            reading: (*reading).to_owned(),
+            surface: (*surface).to_owned(),
+        }),
+        _ => None,
     }
 }
 
@@ -708,6 +817,161 @@ mod tests {
                 day + 3
             )
         );
+    }
+
+    /// 確定の記録を、すべて読む。
+    fn records(store: &Store, since: Option<&str>) -> (Vec<Record>, usize) {
+        let mut records = Vec::new();
+        let lines = store.load_records(since, |record| records.push(record));
+        (records, lines)
+    }
+
+    fn committed(reading: &str, model: &str, shown: &str, confirmed: &str) -> CommittedSegment {
+        CommittedSegment {
+            reading: reading.to_owned(),
+            model: model.to_owned(),
+            shown: shown.to_owned(),
+            confirmed: confirmed.to_owned(),
+        }
+    }
+
+    #[test]
+    fn load_records_reads_every_kind_of_line_in_the_order_of_the_days() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let day = 20_817 * DAY_SECONDS;
+        let segments = [
+            RecordSegment {
+                reading: "あたらしい",
+                model: "新しい",
+                shown: "新しい",
+                confirmed: "新しい",
+            },
+            RecordSegment {
+                reading: "きのう",
+                model: "昨日",
+                shown: "機能",
+                confirmed: "機能",
+            },
+        ];
+        // 次の日の行を、先に書く。
+        store
+            .append_predicted(day + DAY_SECONDS, "前", "あた", "あたらしい", "新しい")
+            .unwrap();
+        store.append_read(day + 1, 12).unwrap();
+        store.append_record(day + 2, "直前の文", &segments).unwrap();
+        store.append_erased(day + 3, 2).unwrap();
+        // 変換せずに確定した行は、model が作った表記と、表示した表記が空である。
+        let plain = RecordSegment {
+            reading: "はい",
+            model: "",
+            shown: "",
+            confirmed: "はい",
+        };
+        store.append_record(day + 4, "", &[plain]).unwrap();
+        // 覚えた内容の file と、予測の候補の file は、確定の記録ではない。
+        store.append_event(day, &pair(true)).unwrap();
+        assert_eq!(
+            records(&store, None),
+            (
+                vec![
+                    Record::Read {
+                        time: day + 1,
+                        count: 12
+                    },
+                    Record::Commit {
+                        time: day + 2,
+                        context: "直前の文".to_owned(),
+                        segments: vec![
+                            committed("あたらしい", "新しい", "新しい", "新しい"),
+                            committed("きのう", "昨日", "機能", "機能"),
+                        ],
+                    },
+                    Record::Erased {
+                        time: day + 3,
+                        count: 2
+                    },
+                    Record::Commit {
+                        time: day + 4,
+                        context: String::new(),
+                        segments: vec![committed("はい", "", "", "はい")],
+                    },
+                    Record::Predicted {
+                        time: day + DAY_SECONDS,
+                        context: "前".to_owned(),
+                        typed: "あた".to_owned(),
+                        reading: "あたらしい".to_owned(),
+                        surface: "新しい".to_owned(),
+                    },
+                ],
+                5
+            )
+        );
+    }
+
+    #[test]
+    fn load_records_since_skips_the_days_before() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let day = 20_817 * DAY_SECONDS;
+        store.append_erased(day - 1, 1).unwrap();
+        store.append_erased(day, 2).unwrap();
+        store.append_erased(day + DAY_SECONDS, 3).unwrap();
+        let counts = |since: Option<&str>| -> Vec<usize> {
+            records(&store, since)
+                .0
+                .iter()
+                .map(|record| match record {
+                    Record::Erased { count, .. } => *count,
+                    _ => 0,
+                })
+                .collect()
+        };
+        assert_eq!(counts(None), [1, 2, 3]);
+        assert_eq!(counts(Some("2026-12-30")), [2, 3]);
+        assert_eq!(counts(Some("2026-12-31")), [3]);
+        assert_eq!(counts(Some("2027-01-01")), [0usize; 0]);
+    }
+
+    #[test]
+    fn load_records_skips_lines_that_cannot_be_read() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let day = 20_817 * DAY_SECONDS;
+        let name = record_name(day);
+        for line in [
+            "",
+            "C",
+            "C\tx\t\tあ\tあ\tあ\tあ",
+            // 文節が無い行と、文節の欄の数が合わない行。
+            "C\t5\t直前の文",
+            "C\t5\t\tあ\tあ\tあ",
+            "C\t5\t\tあ\tあ\tあ\tあ\tい",
+            "X\t5",
+            "X\t5\t-1",
+            "X\t5\t1\t2",
+            "L\t5\tあ",
+            "P\t5\t\tあた\tあたらしい",
+            "Z\t5\t1",
+        ] {
+            store.append(&name, line).unwrap();
+        }
+        store.append_erased(day + 9, 4).unwrap();
+        assert_eq!(
+            records(&store, None),
+            (
+                vec![Record::Erased {
+                    time: day + 9,
+                    count: 4
+                }],
+                13
+            )
+        );
+        // dir が無いときは、何も読まない。
+        let missing = Store {
+            dir: dir.0.join("missing"),
+        };
+        assert_eq!(records(&missing, None), (Vec::new(), 0));
     }
 
     #[test]

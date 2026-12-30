@@ -164,3 +164,16 @@ target/release/yoshina eval ajimee --candidates 8 <AJIMEE-Bench の dir>/JWTD_v2
 `--candidates` を付けると、正解の表記が候補の一覧の何番目までにあるかと、候補の一覧を作る時間も表示する。
 
 ほかの data は、`yoshina eval pairs` に標準入力で渡す。1 行が 1 件で、直前の文、読み、正解の表記を tab で区切る。履歴から作る評価セットは、file に書かずに、pipe で渡す。
+
+## 確定の記録を数える
+
+ユーザーが yoshina で確定した結果を、`<学習の data を置く dir>` の確定の記録から数える。数えるものは [evaluation.md](evaluation.md) の「確定の記録で数えるもの」にある。
+
+```bash
+target/release/yoshina eval records
+target/release/yoshina eval records --since 2026-12-30
+target/release/yoshina eval records --replay
+target/release/yoshina eval records --replay --outputs
+```
+
+`--since` を付けると、その日（協定世界時）より後の記録だけを数える。`--replay` を付けると、今の変換で測り直す。`--outputs` を付けると、選び直した文節と、今の変換が確定した表記と違う確定の、読みと表記も表示する。表示には、ユーザーが打った語が入る。
