@@ -2,6 +2,7 @@
 
 use crate::convert::{candidates, convert};
 use crate::date::{Date, dated};
+use crate::english::add_english;
 use crate::model::Model;
 use crate::symbol::fullwidth;
 
@@ -61,29 +62,79 @@ fn script_description(surface: &str) -> &'static str {
     }
 }
 
-/// 候補の一覧を作る。
+/// 候補の一覧を作る文節。
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    /// model に渡す直前の文。同じ変換の中で、文節より左にある表記も入っている。
+    pub context: &'a str,
+    /// 変換に使った読み。打ち間違いを直してある。
+    pub reading: &'a str,
+    /// 打ったままの読み。
+    pub typed: &'a str,
+    /// 変換で最初に表示した表記。model が作った表記か、学習で替えた表記である。
+    pub first: &'a str,
+    /// model が作った表記。
+    pub model: &'a str,
+    /// 同じ変換の中で、左にある表記。
+    pub left: &'a str,
+    /// 同じ変換の中で、右にある表記。
+    pub right: &'a str,
+}
+
+/// 画面に表示する候補の一覧を作る。
 ///
-/// 並びは `candidates` と同じである。`context` があるときは、`context` を渡さずに変換した表記も並べる。
-/// model が作った候補に無いときは、2 番目に入れる。model は、直前の文にある語をくり返して、
-/// ほかの語を候補に出さないことがある。`today` があり、`reading` が日付の語と同じときは、
-/// `DATE_POSITION` の位置に、日付の候補を入れる。候補が `DATE_POSITION` 個より少ないときは、末尾に入れる。
-/// `first` に半角の英字、数字、記号があるときは、末尾に、`first` を全角にした候補を足す。
-pub fn candidate_list(
+/// `candidate_list` の一覧に、英語の候補（`add_english`）と、打ったままの読みを足す。
+/// 先頭は、変換で最初に表示した表記である。学習で替えた表記のときは、2 番目に model が作った表記を置く。
+/// `count` は、`first` と model が作った候補の、合わせた数の上限である。`today` は今日の日付である。
+pub fn shown_candidates(
     model: &mut dyn Model,
-    context: &str,
-    reading: &str,
-    first: &str,
+    target: Target,
     count: usize,
     today: Option<Date>,
 ) -> Vec<Candidate> {
-    let mut list: Vec<Candidate> = candidates(model, context, reading, first, count)
+    let Target {
+        context,
+        reading,
+        typed,
+        first,
+        model: made,
+        left,
+        right,
+    } = target;
+    let leading: &[&str] = if first == made {
+        &[first]
+    } else {
+        &[first, made]
+    };
+    let mut list = candidate_list(model, context, reading, leading, count, today);
+    add_english(&mut list, leading.len(), left, right);
+    push_typed_reading(&mut list, reading, typed);
+    list
+}
+
+/// 英語の候補と、打ったままの読みのほかの、候補の一覧を作る。
+///
+/// 並びは `candidates` と同じである。`context` があるときは、`context` を渡さずに変換した表記も並べる。
+/// model が作った候補に無いときは、`leading` の表記のすぐ後ろに入れる。model は、直前の文にある語をくり返して、
+/// ほかの語を候補に出さないことがある。`today` があり、`reading` が日付の語と同じときは、
+/// `DATE_POSITION` の位置に、日付の候補を入れる。候補が `DATE_POSITION` 個より少ないときは、末尾に入れる。
+/// 先頭の表記に半角の英字、数字、記号があるときは、末尾に、先頭の表記を全角にした候補を足す。
+fn candidate_list(
+    model: &mut dyn Model,
+    context: &str,
+    reading: &str,
+    leading: &[&str],
+    count: usize,
+    today: Option<Date>,
+) -> Vec<Candidate> {
+    let mut list: Vec<Candidate> = candidates(model, context, reading, leading, count)
         .into_iter()
         .map(Candidate::new)
         .collect();
     if !context.is_empty() {
         let plain = convert(model, "", reading);
         if !plain.is_empty() && list.iter().all(|listed| listed.surface != plain) {
-            list.insert(1.min(list.len()), Candidate::new(plain));
+            list.insert(leading.len().min(list.len()), Candidate::new(plain));
         }
     }
     if let Some((date, description)) = today.and_then(|today| dated(reading, today)) {
@@ -96,7 +147,7 @@ pub fn candidate_list(
         let at = DATE_POSITION.min(list.len());
         list.splice(at..at, dates);
     }
-    let wide = fullwidth(first);
+    let wide = fullwidth(leading[0]);
     if list.iter().all(|listed| listed.surface != wide) {
         list.push(Candidate::described(wide, "全角"));
     }
@@ -108,7 +159,7 @@ pub fn candidate_list(
 /// `reading` は、打ち間違いを直した読みで、`typed` は、打ったままの読みである。
 /// わざと重ねた文字（「すっっごい」）を、候補から選べるようにするためである。
 /// 2 つが同じときと、打ったままの読みが一覧にあるときは、足さない。
-pub fn push_typed_reading(list: &mut Vec<Candidate>, reading: &str, typed: &str) {
+fn push_typed_reading(list: &mut Vec<Candidate>, reading: &str, typed: &str) {
     if typed != reading && list.iter().all(|listed| listed.surface != typed) {
         list.push(Candidate::new(typed));
     }
@@ -184,7 +235,7 @@ mod tests {
     #[test]
     fn candidate_list_without_a_date_follows_the_model_candidates() {
         let mut model = listing(&["昨日", "機能"]);
-        let list = candidate_list(&mut model, "", "きのう", "昨日", 8, None);
+        let list = candidate_list(&mut model, "", "きのう", &["昨日"], 8, None);
         assert_eq!(surfaces(&list), ["昨日", "機能", "きのう", "キノウ"]);
         assert_eq!(descriptions(&list), ["", "", "ひらがな", "カタカナ"]);
     }
@@ -193,12 +244,12 @@ mod tests {
     fn candidate_list_has_no_surface_with_part_of_the_reading_made_into_marks() {
         // model が「まる」を「○」に、「の」を「、」にした候補は、かなだけの表記ではない。
         let mut model = listing(&["困る", "こまる", "コ○", "こ○"]);
-        let list = candidate_list(&mut model, "", "こまる", "困る", 8, None);
+        let list = candidate_list(&mut model, "", "こまる", &["困る"], 8, None);
         assert_eq!(surfaces(&list), ["困る", "こまる", "コマル"]);
         assert_eq!(descriptions(&list), ["", "ひらがな", "カタカナ"]);
 
         let mut model = listing(&["望ましい", "、ぞましい"]);
-        let list = candidate_list(&mut model, "", "のぞましい", "望ましい", 8, None);
+        let list = candidate_list(&mut model, "", "のぞましい", &["望ましい"], 8, None);
         assert_eq!(surfaces(&list), ["望ましい", "のぞましい", "ノゾマシイ"]);
         assert_eq!(descriptions(&list), ["", "ひらがな", "カタカナ"]);
     }
@@ -217,13 +268,13 @@ mod tests {
             })
         };
         let mut repeating = model().listing(&["機能"]);
-        let list = candidate_list(&mut repeating, "機能", "きのう", "機能", 8, None);
+        let list = candidate_list(&mut repeating, "機能", "きのう", &["機能"], 8, None);
         assert_eq!(surfaces(&list), ["機能", "昨日", "きのう", "キノウ"]);
         assert_eq!(repeating.calls, [(String::new(), "きのう".to_owned())]);
 
         // model が作った候補にあるときは、並びを変えない。
         let mut listing_both = model().listing(&["機能", "帰納", "昨日"]);
-        let list = candidate_list(&mut listing_both, "機能", "きのう", "機能", 8, None);
+        let list = candidate_list(&mut listing_both, "機能", "きのう", &["機能"], 8, None);
         assert_eq!(
             surfaces(&list),
             ["機能", "帰納", "昨日", "きのう", "キノウ"]
@@ -231,7 +282,7 @@ mod tests {
 
         // 直前の文が無いときは、もう 1 回変換しない。
         let mut plain = model().listing(&["昨日"]);
-        let list = candidate_list(&mut plain, "", "きのう", "昨日", 8, None);
+        let list = candidate_list(&mut plain, "", "きのう", &["昨日"], 8, None);
         assert_eq!(surfaces(&list), ["昨日", "きのう", "キノウ"]);
         assert!(plain.calls.is_empty());
     }
@@ -239,7 +290,7 @@ mod tests {
     #[test]
     fn candidate_list_puts_dates_at_the_fourth_position() {
         let mut model = listing(&["昨日", "きのう", "機能"]);
-        let list = candidate_list(&mut model, "", "きのう", "昨日", 8, Some(today()));
+        let list = candidate_list(&mut model, "", "きのう", &["昨日"], 8, Some(today()));
         assert_eq!(
             surfaces(&list),
             [
@@ -270,7 +321,7 @@ mod tests {
     fn candidate_list_puts_dates_at_the_end_of_a_short_list() {
         // model が候補を返さないと、一覧は、表記、ひらがな、カタカナになる。
         let mut model = listing(&[]);
-        let list = candidate_list(&mut model, "", "あす", "明日", 8, Some(today()));
+        let list = candidate_list(&mut model, "", "あす", &["明日"], 8, Some(today()));
         assert_eq!(
             surfaces(&list),
             [
@@ -283,7 +334,7 @@ mod tests {
             ]
         );
         // 候補が 2 個のとき。
-        let list = candidate_list(&mut model, "", "あす", "あす", 8, Some(today()));
+        let list = candidate_list(&mut model, "", "あす", &["あす"], 8, Some(today()));
         assert_eq!(
             surfaces(&list),
             ["あす", "アス", "2026/12/31", "2026-12-31", "2026年12月31日"]
@@ -293,7 +344,7 @@ mod tests {
     #[test]
     fn candidate_list_puts_dates_into_a_long_list() {
         let mut model = listing(&["今日", "きょう", "共", "教", "強", "京", "狂", "響"]);
-        let list = candidate_list(&mut model, "", "きょう", "今日", 8, Some(today()));
+        let list = candidate_list(&mut model, "", "きょう", &["今日"], 8, Some(today()));
         assert_eq!(
             surfaces(&list),
             [
@@ -318,29 +369,29 @@ mod tests {
     fn candidate_list_ends_with_the_fullwidth_surface() {
         // かなの無い読みは、変換で表示した表記と、全角にした表記が並ぶ。
         let mut model = listing(&[]);
-        let list = candidate_list(&mut model, "", "3.5", "3.5", 8, None);
+        let list = candidate_list(&mut model, "", "3.5", &["3.5"], 8, None);
         assert_eq!(surfaces(&list), ["3.5", "３．５"]);
         assert_eq!(descriptions(&list), ["", "全角"]);
 
         let mut model = listing(&["100円", "百円"]);
-        let list = candidate_list(&mut model, "", "100えん", "100円", 8, None);
+        let list = candidate_list(&mut model, "", "100えん", &["100円"], 8, None);
         assert_eq!(surfaces(&list), ["100円", "100えん", "100エン", "１００円"]);
         assert_eq!(descriptions(&list), ["", "", "", "全角"]);
 
         let mut model = listing(&[]);
-        let list = candidate_list(&mut model, "", "2026/12/29", "2026/12/29", 8, None);
+        let list = candidate_list(&mut model, "", "2026/12/29", &["2026/12/29"], 8, None);
         assert_eq!(surfaces(&list), ["2026/12/29", "２０２６／１２／２９"]);
     }
 
     #[test]
     fn candidate_list_has_no_fullwidth_surface_without_halfwidth_characters() {
         let mut model = listing(&["昨日", "機能"]);
-        let list = candidate_list(&mut model, "", "きのう", "昨日", 8, Some(today()));
+        let list = candidate_list(&mut model, "", "きのう", &["昨日"], 8, Some(today()));
         // 日付の候補の半角の数字は、全角の候補にしない。
         assert!(descriptions(&list).iter().all(|&d| d != "全角"));
 
         let mut model = listing(&[]);
-        let list = candidate_list(&mut model, "", "！", "！", 8, None);
+        let list = candidate_list(&mut model, "", "！", &["！"], 8, None);
         assert_eq!(surfaces(&list), ["！"]);
     }
 
@@ -348,7 +399,7 @@ mod tests {
     fn candidate_list_fullwidth_surface_follows_the_first_candidate() {
         // 全角にするのは、変換で表示した表記である。読みではない。
         let mut model = listing(&[]);
-        let list = candidate_list(&mut model, "", "5kgのこめ", "5kgの米", 8, None);
+        let list = candidate_list(&mut model, "", "5kgのこめ", &["5kgの米"], 8, None);
         assert_eq!(
             surfaces(&list),
             ["5kgの米", "5kgのこめ", "5kgノコメ", "５ｋｇの米"]
@@ -358,7 +409,7 @@ mod tests {
     #[test]
     fn push_typed_reading_adds_the_typed_reading_at_the_end() {
         let mut model = listing(&["凄い"]);
-        let mut list = candidate_list(&mut model, "", "すっごい", "すっごい", 8, None);
+        let mut list = candidate_list(&mut model, "", "すっごい", &["すっごい"], 8, None);
         push_typed_reading(&mut list, "すっごい", "すっっごい");
         assert_eq!(
             surfaces(&list),
@@ -371,7 +422,7 @@ mod tests {
 
         // 全角にした候補があるときは、全角にした候補の後ろに足す。
         let mut model = listing(&[]);
-        let mut list = candidate_list(&mut model, "", "100えん", "100円", 8, None);
+        let mut list = candidate_list(&mut model, "", "100えん", &["100円"], 8, None);
         push_typed_reading(&mut list, "100えん", "100えんん");
         assert_eq!(
             surfaces(&list),
@@ -382,13 +433,13 @@ mod tests {
     #[test]
     fn push_typed_reading_adds_nothing_when_the_reading_is_as_typed() {
         let mut model = listing(&["昨日", "機能"]);
-        let mut list = candidate_list(&mut model, "", "きのう", "昨日", 8, None);
+        let mut list = candidate_list(&mut model, "", "きのう", &["昨日"], 8, None);
         let before = list.clone();
         push_typed_reading(&mut list, "きのう", "きのう");
         assert_eq!(list, before);
         // 打ったままの読みが一覧にあるときは、足さない。
         let mut model = listing(&["きょてんん"]);
-        let mut list = candidate_list(&mut model, "", "きょてん", "拠点", 8, None);
+        let mut list = candidate_list(&mut model, "", "きょてん", &["拠点"], 8, None);
         let before = list.clone();
         push_typed_reading(&mut list, "きょてん", "きょてんん");
         assert_eq!(list, before);
@@ -398,8 +449,8 @@ mod tests {
     fn candidate_list_has_no_dates_for_other_readings() {
         for reading in ["きのうの", "きかく", "100えん", "きのう。"] {
             let mut model = listing(&[]);
-            let with_today = candidate_list(&mut model, "", reading, reading, 8, Some(today()));
-            let without = candidate_list(&mut model, "", reading, reading, 8, None);
+            let with_today = candidate_list(&mut model, "", reading, &[reading], 8, Some(today()));
+            let without = candidate_list(&mut model, "", reading, &[reading], 8, None);
             assert_eq!(with_today, without, "{reading}");
         }
     }
@@ -407,7 +458,14 @@ mod tests {
     #[test]
     fn candidate_list_passes_the_context_and_the_count_to_the_model() {
         let mut model = listing(&["昨日"]);
-        candidate_list(&mut model, "直前の文", "きのう", "昨日", 5, Some(today()));
+        candidate_list(
+            &mut model,
+            "直前の文",
+            "きのう",
+            &["昨日"],
+            5,
+            Some(today()),
+        );
         assert_eq!(
             model.list_calls,
             [("直前の文".to_owned(), "きのう".to_owned(), 5)]
@@ -426,8 +484,8 @@ mod tests {
             let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
             let mut model = listing(&listed);
             let first = reading.clone();
-            let without = candidate_list(&mut model, "", &reading, &first, count, None);
-            let with_today = candidate_list(&mut model, "", &reading, &first, count, Some(today));
+            let without = candidate_list(&mut model, "", &reading, &[&first], count, None);
+            let with_today = candidate_list(&mut model, "", &reading, &[&first], count, Some(today));
 
             // 先頭の候補は変わらない。
             prop_assert_eq!(&with_today[0], &without[0]);

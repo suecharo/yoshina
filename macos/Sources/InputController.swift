@@ -2,7 +2,7 @@ import Carbon.HIToolbox
 import Cocoa
 import InputMethodKit
 
-/// yoshina の process に 1 つだけある、model と直前の文。
+/// yoshina の process に 1 つだけある、model と、直前の文と学習で覚えた内容。
 enum Engine {
     /// 最初に読んだときに、model を読み込む。読み込めないときは nil で、変換は読みをそのまま表記にする。
     static let model: OpaquePointer? = {
@@ -14,7 +14,8 @@ enum Engine {
         return model
     }()
 
-    /// 直前の文。macOS は、入力ソースが切り替わるたびに `YoshinaInputController` を作り直すので、
+    /// 直前の文と、学習で覚えた内容。最初に読んだときに、学習の data の file を読む。
+    /// macOS は、入力ソースが切り替わるたびに `YoshinaInputController` を作り直すので、
     /// 入力先ごとに持つと、入力ソースを切り替えたときに消える。
     static let context = yoshina_context_new()
 }
@@ -46,6 +47,17 @@ enum FrontApp {
 /// ここでは、key の値を変換の本体に渡し、返された文字を入力先に設定する。
 @objc(YoshinaInputController)
 final class YoshinaInputController: IMKInputController {
+    /// 入力先が決める範囲。確定した文字と下線付きの文字を、入力中の文字がある所に入れる。
+    private static let unspecified = NSRange(location: NSNotFound, length: NSNotFound)
+
+    /// 有効な入力先。入力先が無いときは nil である。
+    ///
+    /// app を移ると、macOS は、次の入力先を有効にした後に、前の入力先を無効にすることがある。
+    private static weak var active: YoshinaInputController?
+
+    /// 次の入力先が、もう有効になっているか。
+    private var isLate: Bool { Self.active != nil && Self.active !== self }
+
     private let session = yoshina_session_new()
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
@@ -63,6 +75,11 @@ final class YoshinaInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         Trace.log("activate \(name)")
+        if Self.active !== self {
+            // 前の入力先を無効にする呼び出しは、この後に来ることがある。前の入力先の候補を、先に消す。
+            CandidateWindow.shared.hide()
+        }
+        Self.active = self
         super.activateServer(sender)
         #if YOSHINA_TRACE
             // 入力先が有効になったときにも読む。key を打たなくても、入力先が返す値を記録できる。
@@ -124,43 +141,60 @@ final class YoshinaInputController: IMKInputController {
     /// 入力先の app が確定を求めるときに、macOS が呼ぶ。
     override func commitComposition(_ sender: Any!) {
         Trace.log("commit-composition \(name)")
-        guard let client = sender as? (any IMKTextInput) else { return }
-        apply(yoshina_session_commit(session, Engine.context), to: client)
+        commitShown(to: sender)
     }
 
     /// 入力先が変わるときと、入力ソースが切り替わるときに、macOS が呼ぶ。
     /// 表示されている文字を確定する。確定した文字は、直前の文に入る。
     override func deactivateServer(_ sender: Any!) {
-        Trace.log("deactivate \(name)")
-        if let client = sender as? (any IMKTextInput) {
-            apply(yoshina_session_commit(session, Engine.context), to: client)
+        Trace.log("deactivate \(name) late=\(isLate ? 1 : 0)")
+        commitShown(to: sender)
+        if !isLate {
+            CandidateWindow.shared.hide()
+            Self.active = nil
         }
-        CandidateWindow.shared.hide()
         super.deactivateServer(sender)
     }
 
-    private func apply(_ response: YoshinaResponse, to client: any IMKTextInput) {
-        let unspecified = NSRange(location: NSNotFound, length: NSNotFound)
+    /// 表示されている文字を確定する。
+    ///
+    /// 次の入力先がもう有効になっているときは、次の入力先の直前の文と、候補の window を変えない。
+    private func commitShown(to sender: Any!) {
+        guard let client = sender as? (any IMKTextInput) else { return }
+        if isLate {
+            apply(yoshina_session_commit_late(session, Engine.context), to: client, showsCandidates: false)
+        } else {
+            apply(yoshina_session_commit(session, Engine.context), to: client)
+        }
+    }
+
+    private func apply(_ response: YoshinaResponse, to client: any IMKTextInput, showsCandidates: Bool = true) {
+        // 返された文字は、`session` の関数を次に呼ぶまでしか読めない。
+        // 入力先への呼び出しの間に、macOS が `commitComposition` を呼んでもよいように、先にすべて写す。
         let commit = String(cString: response.commit)
+        let preedit = String(cString: response.preedit)
+        let candidates = String(cString: response.candidates)
         if !commit.isEmpty {
-            client.insertText(commit, replacementRange: unspecified)
+            client.insertText(commit, replacementRange: Self.unspecified)
             Probe.didCommit(commit, to: client)
         }
-        updatePreedit(response, in: client)
-        showCandidates(response, in: client)
+        if response.update_preedit {
+            setPreedit(preedit, response, in: client)
+        }
+        if showsCandidates {
+            showCandidates(candidates, response, in: client)
+        }
         Trace.log(
             "applied commit=\(commit.utf16.count)"
-                + " preedit=\(response.update_preedit ? "\(String(cString: response.preedit).utf16.count)" : "same")"
+                + " preedit=\(response.update_preedit ? "\(preedit.utf16.count)" : "same")"
                 + " cursor=\(response.cursor) segment=\(response.selected_start),\(response.selected_length)"
-                + " candidates=\(response.candidates.pointee == 0 ? 0 : 1)"
+                + " candidates=\(candidates.isEmpty ? 0 : 1)"
                 + " \(Probe.sharing(of: CandidateWindow.shared.windowNumber))"
                 + " after \(Probe.ranges(client))")
     }
 
-    private func updatePreedit(_ response: YoshinaResponse, in client: any IMKTextInput) {
-        let unspecified = NSRange(location: NSNotFound, length: NSNotFound)
-        guard response.update_preedit else { return }
-        let preedit = NSMutableAttributedString(string: String(cString: response.preedit))
+    private func setPreedit(_ text: String, _ response: YoshinaResponse, in client: any IMKTextInput) {
+        let preedit = NSMutableAttributedString(string: text)
         let whole = NSRange(location: 0, length: preedit.length)
         // 下線の見た目は、macOS が入力中の文字に使う見た目にする。
         setMark(kTSMHiliteConvertedText, on: preedit, range: whole)
@@ -175,13 +209,13 @@ final class YoshinaInputController: IMKInputController {
         client.setMarkedText(
             preedit,
             selectionRange: NSRange(location: Int(response.cursor), length: 0),
-            replacementRange: unspecified)
+            replacementRange: Self.unspecified)
     }
 
     /// 候補の一覧を、選ばれている文節の下に表示する。入力中の予測の候補は、読みの下に表示する。候補が無いときは、一覧を消す。
-    private func showCandidates(_ response: YoshinaResponse, in client: any IMKTextInput) {
+    private func showCandidates(_ lines: String, _ response: YoshinaResponse, in client: any IMKTextInput) {
         // 1 行が 1 つの候補で、説明がある候補は、表記と説明を tab で区切ってある。
-        let candidates = String(cString: response.candidates).split(separator: "\n").map { line in
+        let candidates = lines.split(separator: "\n").map { line in
             let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
             return Candidate(surface: String(parts[0]), description: parts.count > 1 ? String(parts[1]) : "")
         }
@@ -191,8 +225,10 @@ final class YoshinaInputController: IMKInputController {
         }
         var anchor = NSRect.zero
         client.attributes(forCharacterIndex: Int(response.selected_start), lineHeightRectangle: &anchor)
-        if anchor == .zero {
+        let values = [anchor.origin.x, anchor.origin.y, anchor.size.width, anchor.size.height]
+        if anchor == .zero || !values.allSatisfy(\.isFinite) {
             // 文字の位置を返さない app では、mouse の位置に表示する。
+            // 無限大か NaN の位置を window に設定すると、process が落ちる。
             anchor = NSRect(origin: NSEvent.mouseLocation, size: .zero)
         }
         // 入力中の予測の候補は、どれも選ばれていない。

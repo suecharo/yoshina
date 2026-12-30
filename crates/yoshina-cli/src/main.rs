@@ -6,10 +6,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Deserialize;
-use yoshina_core::candidate::{candidate_list, push_typed_reading};
-use yoshina_core::convert::{candidates, convert};
+use yoshina_core::candidate::{Target, shown_candidates};
+use yoshina_core::convert::convert;
 use yoshina_core::date::Date;
-use yoshina_core::english::add_english;
 use yoshina_core::records::{Counts, chosen_segments, count, replays};
 use yoshina_core::segment::segments;
 use yoshina_core::store::{Record, Store, learning_dir};
@@ -34,12 +33,21 @@ const USAGE: &str = "\
       1 行は、直前の文、読み、正解の表記を tab で区切る。正解の表記は 2 つ以上書ける。
   yoshina [--model <GGUF の file>] eval records [--since <YYYY-MM-DD>] [--replay] [--outputs]
       学習の data を置く dir の確定の記録から、ユーザーが、変換で表示された表記をどう扱ったかを数える。
-      --since を付けると、その日（協定世界時）より後の記録だけを数える。
+      --since を付けると、その日（協定世界時）から後の記録だけを数える。その日も数える。
       --replay を付けると、記録の直前の文と読みを、今の変換で変換して、確定した表記と同じになる確定を数える。
       --outputs を付けると、選び直した文節と、今の変換が確定した表記と違う確定の、読みと表記も表示する。
   yoshina [--model <GGUF の file>] generate [--max-new <token の数>]
       標準入力の 1 行を 1 つの prompt として読み、表記、対数確率の合計、token の数、時間（ms）を tab で区切って表示する。
 ";
+
+/// 標準出力に 1 行を書く。書けないときは、理由を返して、呼んだ関数を終わる。
+///
+/// `println!` は、出力の先（`head` など）が先に閉じると、panic する。
+macro_rules! say {
+    ($($arg:tt)*) => {
+        writeln!(std::io::stdout(), $($arg)*).map_err(|error| error.to_string())?
+    };
+}
 
 /// AJIMEE-Bench の 1 件。
 #[derive(Deserialize)]
@@ -72,16 +80,14 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Str
     }
 }
 
-/// `YYYY-MM-DD` の形の日付を読む。
-fn parse_date(text: &str) -> Option<Date> {
-    let mut parts = text.split('-');
-    let year = parts.next()?.parse().ok()?;
-    let month = parts.next()?.parse().ok()?;
-    let day = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
+/// 日付を値にとる option を `args` から取り除いて、値を返す。
+fn take_date(args: &mut Vec<String>, name: &str) -> Result<Option<Date>, String> {
+    match take_option(args, name)? {
+        Some(text) => Date::parse(&text)
+            .map(Some)
+            .ok_or_else(|| format!("{name} の値が YYYY-MM-DD の形の日付でない: {text}\n\n{USAGE}")),
+        None => Ok(None),
     }
-    Date::new(year, month, day)
 }
 
 /// `name` の flag を `args` から取り除いて、あったかを返す。
@@ -108,16 +114,14 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let context = take_option(&mut rest, "--context")?.unwrap_or_default();
             let show_segments = take_flag(&mut rest, "--segments");
             let count = take_count(&mut rest)?;
-            let today = match take_option(&mut rest, "--today")? {
-                Some(text) => Some(
-                    parse_date(&text)
-                        .ok_or_else(|| format!("--today の値が日付でない: {text}\n\n{USAGE}"))?,
-                ),
-                None => None,
-            };
+            let today = take_date(&mut rest, "--today")?;
             let [reading] = rest.as_slice() else {
                 return Err(USAGE.to_owned());
             };
+            // 知らない option を、読みとして変換しない。
+            if reading.starts_with("--") {
+                return Err(USAGE.to_owned());
+            }
             // Mac に入れた yoshina は、変換の前に、打ち間違いの読みを直す。
             let typed = reading;
             let reading = &corrected(typed);
@@ -125,24 +129,23 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let started = Instant::now();
             let surface = convert(&mut zenz, &context, reading);
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-            println!("{surface}");
+            say!("{surface}");
             eprintln!("{elapsed:.1} ms");
             if show_segments {
                 for segment in segments(reading, &surface) {
-                    println!("{}\t{}", segment.surface, segment.reading);
+                    say!("{}\t{}", segment.surface, segment.reading);
                 }
             }
             if let Some(count) = count {
                 let started = Instant::now();
-                let mut list = candidate_list(&mut zenz, &context, reading, &surface, count, today);
-                add_english(&mut list, "", "");
-                push_typed_reading(&mut list, reading, typed);
+                let target = whole(&context, reading, typed, &surface);
+                let list = shown_candidates(&mut zenz, target, count, today);
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 for candidate in &list[1..] {
                     if candidate.description.is_empty() {
-                        println!("{}", candidate.surface);
+                        say!("{}", candidate.surface);
                     } else {
-                        println!("{}\t{}", candidate.surface, candidate.description);
+                        say!("{}\t{}", candidate.surface, candidate.description);
                     }
                 }
                 eprintln!("候補の一覧: {elapsed:.1} ms");
@@ -180,13 +183,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         }
         ["eval", "records", ..] => {
             let mut rest = args[2..].to_vec();
-            let since = take_option(&mut rest, "--since")?;
-            if since
-                .as_deref()
-                .is_some_and(|date| parse_date(date).is_none())
-            {
-                return Err(format!("--since の値が日付でない\n\n{USAGE}"));
-            }
+            let since = take_date(&mut rest, "--since")?;
             let replay = take_flag(&mut rest, "--replay");
             let outputs = take_flag(&mut rest, "--outputs");
             if !rest.is_empty() {
@@ -194,13 +191,13 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             }
             let store = Store::open(&learning_dir()).map_err(|error| error.to_string())?;
             let mut records = Vec::new();
-            let lines = store.load_records(since.as_deref(), |record| records.push(record));
-            println!("確定の記録の行: {lines}");
-            print_counts(&count(&records));
+            let lines = store.load_records(since, |record| records.push(record));
+            say!("確定の記録の行: {lines}");
+            print_counts(&count(&records))?;
             if outputs {
-                println!("選び直した文節（回数、読み、変換で表示した表記、確定した表記）:");
+                say!("選び直した文節（回数、読み、変換で表示した表記、確定した表記）:");
                 for (times, reading, shown, confirmed) in chosen_segments(&records) {
-                    println!("{times}\t{reading}\t{shown}\t{confirmed}");
+                    say!("{times}\t{reading}\t{shown}\t{confirmed}");
                 }
             }
             if replay {
@@ -222,6 +219,19 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             generate(&load()?, max_new)
         }
         _ => Err(USAGE.to_owned()),
+    }
+}
+
+/// 読みの全体を 1 つの文節として、候補の一覧を作る。
+fn whole<'a>(context: &'a str, reading: &'a str, typed: &'a str, first: &'a str) -> Target<'a> {
+    Target {
+        context,
+        reading,
+        typed,
+        first,
+        model: first,
+        left: "",
+        right: "",
     }
 }
 
@@ -262,7 +272,7 @@ fn read_pairs() -> Result<Vec<Item>, String> {
             return Err(format!("{} 行目に、読みが無い", number + 1));
         };
         let expected: Vec<String> = fields.collect();
-        if reading.is_empty() || expected.is_empty() {
+        if reading.is_empty() || expected.is_empty() || expected.contains(&String::new()) {
             return Err(format!("{} 行目に、読みか正解の表記が無い", number + 1));
         }
         items.push(Item {
@@ -314,16 +324,17 @@ fn evaluate(
             matched += 1;
         }
         if outputs {
-            println!("{}\t{surface}", item.index);
+            say!("{}\t{surface}", item.index);
         }
         if let Some(count) = count {
             let started = Instant::now();
-            let list = candidates(zenz, &item.context, &reading, &surface, count);
+            let target = whole(&item.context, &reading, &item.reading, &surface);
+            let list = shown_candidates(zenz, target, count, None);
             list_times.push(started.elapsed().as_secs_f64() * 1000.0);
             lengths.push(list.len() as f64);
             if let Some(rank) = list
                 .iter()
-                .position(|candidate| item.expected.contains(candidate))
+                .position(|candidate| item.expected.contains(&candidate.surface))
             {
                 if ranks.len() <= rank {
                     ranks.resize(rank + 1, 0);
@@ -332,26 +343,26 @@ fn evaluate(
             }
         }
     }
-    println!("一致: {matched}/{total} ({:.1}%)", percent(matched));
-    println!("1 件の時間: {}", summarize(&mut times));
+    say!("一致: {matched}/{total} ({:.1}%)", percent(matched));
+    say!("1 件の時間: {}", summarize(&mut times));
     if count.is_some() {
         let mut within = 0;
         for (rank, found) in ranks.iter().enumerate() {
             within += found;
-            println!(
+            say!(
                 "正解が {} 番目までにある: {within}/{total} ({:.1}%)",
                 rank + 1,
                 percent(within)
             );
         }
-        println!("正解が候補の一覧に無い: {}/{total}", total - within);
+        say!("正解が候補の一覧に無い: {}/{total}", total - within);
         lengths.sort_by(f64::total_cmp);
-        println!(
+        say!(
             "候補の数: 中央値 {:.0}、最大 {:.0}",
             percentile(&lengths, 0.5),
             lengths[lengths.len() - 1]
         );
-        println!("候補の一覧を作る時間: {}", summarize(&mut list_times));
+        say!("候補の一覧を作る時間: {}", summarize(&mut list_times));
     }
     Ok(())
 }
@@ -366,56 +377,59 @@ fn share(part: usize, whole: usize) -> String {
 }
 
 /// 確定の記録を数えた値を表示する。読みと表記は表示しない。
-fn print_counts(counts: &Counts) {
-    println!("確定: {}", counts.commits + counts.predicted);
-    println!("変換して確定した: {}", counts.converted);
-    println!(
+fn print_counts(counts: &Counts) -> Result<(), String> {
+    say!("確定: {}", counts.commits + counts.predicted);
+    say!("変換して確定した: {}", counts.converted);
+    say!(
         "  変換で表示した表記のまま確定した: {}",
         share(counts.kept, counts.converted)
     );
-    println!(
+    say!(
         "  候補から選び直して確定した: {}",
         share(counts.chosen, counts.converted)
     );
-    println!(
+    say!(
         "  確定の直後に文字を消した: {}（表記の全体を消した: {}）",
         share(counts.erased_converted, counts.converted),
         counts.erased_converted_whole
     );
-    println!("変換して確定した文節: {}", counts.segments);
-    println!(
+    say!("変換して確定した文節: {}", counts.segments);
+    say!(
         "  変換で表示した表記のまま確定した: {}",
         share(counts.kept_segments, counts.segments)
     );
-    println!(
+    say!(
         "  候補から選び直した: {}",
         share(counts.chosen_segments, counts.segments)
     );
-    println!("学習が表記を替えた文節: {}", counts.learned_segments);
-    println!(
+    say!("学習が表記を替えた文節: {}", counts.learned_segments);
+    say!(
         "  替えた表記のまま確定した: {}",
         share(counts.learned_kept, counts.learned_segments)
     );
-    println!(
+    say!(
         "  model が作った表記に戻した: {}",
         share(counts.learned_reverted, counts.learned_segments)
     );
-    println!(
+    say!(
         "  ほかの表記を選んだ: {}",
         share(counts.learned_other, counts.learned_segments)
     );
-    println!(
+    say!(
         "変換せずに確定した: {}（直後に文字を消した: {}）",
-        counts.plain, counts.erased_plain
+        counts.plain,
+        counts.erased_plain
     );
-    println!(
+    say!(
         "予測の候補を選んで確定した: {}（直後に文字を消した: {}）",
-        counts.predicted, counts.erased_predicted
+        counts.predicted,
+        counts.erased_predicted
     );
-    println!(
+    say!(
         "入力先の app から読んだ文字を、直前の文にした確定: {}",
         counts.read
     );
+    Ok(())
 }
 
 /// 確定の記録の直前の文と読みを、今の変換で変換して、確定した表記と同じになる確定を数える。
@@ -423,7 +437,7 @@ fn print_counts(counts: &Counts) {
 /// 学習で覚えた内容は使わない。`outputs` が真のときは、今の変換が確定した表記と違う確定の、読みと表記も表示する。
 fn replay_records(zenz: &mut Zenz, records: &[Record], outputs: bool) -> Result<(), String> {
     let (replays, unknown) = replays(records);
-    println!(
+    say!(
         "今の変換で測り直した確定: {}（直前の文が記録に無い確定 {unknown} を除く）",
         replays.len()
     );
@@ -450,23 +464,25 @@ fn replay_records(zenz: &mut Zenz, records: &[Record], outputs: bool) -> Result<
             different.push((replay, surface));
         }
     }
-    println!(
+    say!(
         "  記録のときに model が作った表記が、確定した表記と同じ: {}",
         share(then, total)
     );
-    println!(
+    say!(
         "  今の変換の表記が、確定した表記と同じ: {}",
         share(now, total)
     );
-    println!("  記録のときは違い、今は同じ: {fixed}");
-    println!("  記録のときは同じで、今は違う: {broken}");
-    println!("1 件の時間: {}", summarize(&mut times));
+    say!("  記録のときは違い、今は同じ: {fixed}");
+    say!("  記録のときは同じで、今は違う: {broken}");
+    say!("1 件の時間: {}", summarize(&mut times));
     if outputs {
-        println!("今の変換が、確定した表記と違う確定（直前の文、読み、今の表記、確定した表記）:");
+        say!("今の変換が、確定した表記と違う確定（直前の文、読み、今の表記、確定した表記）:");
         for (replay, surface) in different {
-            println!(
+            say!(
                 "{}\t{}\t{surface}\t{}",
-                replay.context, replay.reading, replay.confirmed
+                replay.context,
+                replay.reading,
+                replay.confirmed
             );
         }
     }
@@ -475,10 +491,11 @@ fn replay_records(zenz: &mut Zenz, records: &[Record], outputs: bool) -> Result<
 
 /// 標準入力から、tab で区切った読みと表記を読み、文節の読みと表記を、tab で区切って 1 行に並べる。
 fn split_pairs() -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     for (number, line) in std::io::stdin().lock().lines().enumerate() {
         let line = line.map_err(|error| error.to_string())?;
+        if line.is_empty() {
+            continue;
+        }
         let Some((reading, surface)) = line.split_once('\t') else {
             return Err(format!("{} 行目に、表記が無い", number + 1));
         };
@@ -486,7 +503,7 @@ fn split_pairs() -> Result<(), String> {
             .into_iter()
             .flat_map(|segment| [segment.reading, segment.surface])
             .collect();
-        writeln!(out, "{}", fields.join("\t")).map_err(|error| error.to_string())?;
+        say!("{}", fields.join("\t"));
     }
     Ok(())
 }

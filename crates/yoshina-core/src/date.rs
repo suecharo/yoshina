@@ -45,6 +45,22 @@ impl Date {
         valid.then_some(Date { year, month, day })
     }
 
+    /// `YYYY-MM-DD` の形の日付を読む。月と日は、2 桁である。
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split('-');
+        let year = parts.next()?.parse().ok()?;
+        let month = parts.next()?.parse().ok()?;
+        let day = parts.next()?.parse().ok()?;
+        let date = Date::new(year, month, day)?;
+        (date.hyphenated() == text).then_some(date)
+    }
+
+    /// `YYYY-MM-DD` の形にする。
+    pub fn hyphenated(self) -> String {
+        let Date { year, month, day } = self;
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+
     /// `days` 日後の日付。負の数を渡すと、前の日付を返す。
     pub fn add_days(self, days: i32) -> Self {
         Self::from_days(self.to_days() + i64::from(days))
@@ -74,7 +90,7 @@ impl Date {
     }
 
     /// 1970-01-01 から数えた日数から、日付を作る。
-    fn from_days(days: i64) -> Self {
+    pub(crate) fn from_days(days: i64) -> Self {
         let days = days + DAYS_TO_EPOCH;
         let era = days.div_euclid(DAYS_IN_ERA);
         let day_of_era = days.rem_euclid(DAYS_IN_ERA);
@@ -136,6 +152,27 @@ mod tests {
             (-1, 1, 1),
         ] {
             assert_eq!(Date::new(year, month, day), None, "{year}-{month}-{day}");
+        }
+    }
+
+    #[test]
+    fn parse_reads_only_the_padded_form() {
+        assert_eq!(Date::parse("2027-01-05"), Date::new(2027, 1, 5));
+        assert_eq!(Date::parse("0001-01-01"), Date::new(1, 1, 1));
+        for text in [
+            "",
+            "2027-1-5",
+            "2027-01-5",
+            "2027-1-005",
+            "27-01-05",
+            "2027-02-29",
+            "2027-01-05-",
+            "2027-01",
+            "2027/01/05",
+            "+2027-01-05",
+            " 2027-01-05",
+        ] {
+            assert_eq!(Date::parse(text), None, "{text}");
         }
     }
 
@@ -219,6 +256,7 @@ mod tests {
         fn from_days_and_to_days_are_inverse(days in days()) {
             let date = Date::from_days(days);
             prop_assert_eq!(date.to_days(), days);
+            prop_assert_eq!(Date::parse(&date.hyphenated()), Some(date));
             prop_assert_eq!(Date::new(date.year, date.month, date.day), Some(date));
         }
 

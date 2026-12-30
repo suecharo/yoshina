@@ -190,12 +190,14 @@ impl Table {
     /// `text` の先頭から、文字を決められるだけ決める。決めた文字を `fixed` に足し、残りを返す。
     ///
     /// `wait` が真のときは、続きを打つと別の行になる所で止める。
+    /// 偽のときは、次の入力の先頭に英字を残す行（「ww」の「っ」と「w」）を使わない。続きのかなが打たれないためである。
     fn resolve(&self, mut text: String, wait: bool, fixed: &mut String) -> String {
         while !text.is_empty() {
             if wait && self.prefixes.contains(&text) {
                 break;
             }
-            match self.longest_row(&text) {
+            let row = self.longest_row(&text);
+            match row.filter(|row| wait || row.pending.is_empty()) {
                 Some(row) => {
                     fixed.extend(row.output.chars().map(to_fullwidth));
                     text = format!("{}{}", row.pending, &text[row.key.len()..]);
@@ -253,7 +255,7 @@ pub fn push(pending: &str, input: char) -> (String, String) {
 
 /// ひらがなになる前の英字 `pending` を、続きが打たれないものとして決める。
 ///
-/// 「n」は「ん」に決まる。表に無い英字と記号は、全角の文字に決まる。
+/// 「n」は「ん」に決まる。ほかの英字と記号は、全角の文字に決まる。
 pub fn finish(pending: &str) -> String {
     let mut fixed = String::new();
     TABLE.resolve(pending.to_string(), false, &mut fixed);
@@ -481,7 +483,10 @@ mod tests {
         assert_eq!(finish("k"), "ｋ");
         assert_eq!(finish("ky"), "ｋｙ");
         assert_eq!(finish("ny"), "んｙ");
-        assert_eq!(finish("ww"), "っｗ");
+        // 続きのかなが打たれなかった子音は、表示のとおりの英字にする。
+        assert_eq!(finish("ww"), "ｗｗ");
+        assert_eq!(finish("kk"), "ｋｋ");
+        assert_eq!(finish("tc"), "ｔｃ");
         assert_eq!(finish("t'"), "ｔ’");
     }
 

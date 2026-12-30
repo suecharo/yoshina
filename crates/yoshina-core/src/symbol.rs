@@ -44,6 +44,16 @@ pub fn to_fullwidth_digit(c: char) -> char {
     }
 }
 
+/// 全角の数字を、半角の数字にする。ほかの文字は変えない。
+pub fn to_halfwidth_digits(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
 /// 入力中に表示する読みの、全角の数字のすぐ右の記号を、`SHOWN_AFTER_DIGIT` の文字にする。文字の数は変えない。
 ///
 /// 左の文字だけを見る。記号を打った時点で表示が決まり、続けて打った文字では変わらない。

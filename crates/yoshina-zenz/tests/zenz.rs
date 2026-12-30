@@ -130,18 +130,6 @@ fn convert_empty_reading_returns_an_empty_surface() {
 }
 
 #[test]
-fn convert_calls_do_not_affect_each_other() {
-    let mut zenz = load();
-    let first = zenz.convert("新しい画面に追加する", "きのう").unwrap();
-    let other = zenz.convert("", "こうえんでこうえんをきく").unwrap();
-    assert_eq!(
-        zenz.convert("新しい画面に追加する", "きのう").unwrap(),
-        first
-    );
-    assert_eq!(zenz.convert("", "こうえんでこうえんをきく").unwrap(), other);
-}
-
-#[test]
 fn model_calls_after_other_prompts_return_the_same_values_as_a_new_model() {
     // 同じ prompt、先頭が同じ prompt、短くなった prompt、別の prompt を、続けて渡す。
     let calls = [
@@ -489,15 +477,6 @@ fn log_probs_returns_one_value_per_surface_in_order() {
             .iter()
             .all(|value| value.is_finite() && *value <= 0.0)
     );
-}
-
-#[test]
-fn log_probs_calls_do_not_affect_each_other() {
-    let mut zenz = load();
-    let first = zenz.log_probs("", "きのう", &["昨日", "機能"]).unwrap();
-    zenz.log_probs("追加する", "きかん", &["期間"]).unwrap();
-    assert_eq!(zenz.convert("", "きのう"), Ok("昨日".to_owned()));
-    assert_eq!(zenz.log_probs("", "きのう", &["昨日", "機能"]), Ok(first));
 }
 
 #[test]

@@ -95,7 +95,11 @@ YoshinaResponse yoshina_session_handle_key(
     const char *text, uint32_t modifiers, YoshinaDate today);
 
 // 表示されている文字を確定して、確定した文字を context の後ろに足す。
-// 入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
+// 入力先が変わるとき、入力ソースが切り替わるとき、入力先の app が確定を求めるときに呼ぶ。
 YoshinaResponse yoshina_session_commit(YoshinaSession *session, YoshinaContext *context);
+
+// 表示されている文字を確定する。次の入力先が有効になった後に、前の入力先の確定が遅れて来たときに呼ぶ。
+// 確定した文字を、context の直前の文に足さない。学習には渡す。
+YoshinaResponse yoshina_session_commit_late(YoshinaSession *session, YoshinaContext *context);
 
 #endif

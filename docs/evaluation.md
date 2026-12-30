@@ -12,7 +12,7 @@
 | yoshina の確定の記録 | ユーザーが yoshina で確定した、読みと、変換で表示した表記と、確定した表記 |
 
 - 4 つの data は、どれも yoshina の repo に入れない
-- yoshina の確定の記録は、yoshina が Mac の中に保存する file である（[architecture.md](architecture.md) の「学習の data」）。ユーザーが yoshina を使った結果を測る
+- yoshina の確定の記録は、yoshina が Mac の中に保存する file である（[learning.md](learning.md) の「学習の data」）。ユーザーが yoshina を使った結果を測る
 - 履歴から作る評価セットは、測るたびに、学習履歴の file から memory の中で作る。disk に書かない。学習履歴には、人名や取引先の語が入っているためである
 - AJIMEE-Bench（`github.com/azooKey/AJIMEE-Bench`）と anthy の corpus（`github.com/fujiwarat/anthy-unicode` の `calctrans/`）は、公開されている repo から取ってきて使う。AJIMEE-Bench のライセンスは CC BY-SA 3.0 である
 

@@ -20,8 +20,9 @@ VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
 
 # YOSHINA_TRACE=1 を付けると、調査用の記録を書く yoshina を build する。
 TRACE=()
-if [ -n "${YOSHINA_TRACE:-}" ]; then
+if [ "${YOSHINA_TRACE:-}" = 1 ]; then
   TRACE=(-D YOSHINA_TRACE)
+  echo "調査用の記録を書く yoshina を build する"
 fi
 
 swiftc -O ${TRACE[@]+"${TRACE[@]}"} -o "$APP/Contents/MacOS/yoshina" "$ROOT"/macos/Sources/*.swift \

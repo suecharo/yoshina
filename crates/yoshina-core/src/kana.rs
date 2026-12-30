@@ -1,4 +1,4 @@
-//! かなの変換。
+//! かなの変換と、文字の種類。
 
 /// ひらがなをカタカナにする。ひらがな以外の文字は変えない。
 pub fn to_katakana(text: &str) -> String {
@@ -10,8 +10,33 @@ pub fn to_katakana(text: &str) -> String {
         .collect()
 }
 
+/// ひらがなか。「ー」は入らない。
+pub(crate) fn is_hiragana(c: char) -> bool {
+    matches!(c, 'ぁ'..='ゖ' | 'ゝ' | 'ゞ')
+}
+
+/// カタカナか。半角のカタカナも入る。「ー」と、漢字と同じに扱う「ヶ」「ヵ」は入らない。
+pub(crate) fn is_katakana(c: char) -> bool {
+    matches!(c, 'ァ'..='ヺ' | 'ヽ' | 'ヾ' | 'ｦ'..='ﾟ') && !matches!(c, 'ヶ' | 'ヵ')
+}
+
+/// 漢字か。「1ヶ月」の「ヶ」と、「ヵ」は、読みが「か」なので、漢字と同じに扱う。
+pub(crate) fn is_kanji(c: char) -> bool {
+    matches!(c,
+        '々' | '〆' | '〇' | 'ヶ' | 'ヵ'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{3ffff}')
+}
+
+/// model が読みから作る文字（かなと漢字）か。数字、記号、英字は偽である。
+pub(crate) fn is_japanese(c: char) -> bool {
+    is_hiragana(c) || is_katakana(c) || is_kanji(c) || c == 'ー'
+}
+
 /// かなが 1 文字でもあるか。
-pub fn has_kana(text: &str) -> bool {
+pub(crate) fn has_kana(text: &str) -> bool {
     text.chars().any(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ'))
 }
 
@@ -26,6 +51,38 @@ mod tests {
         assert!(has_kana("APIキー"));
         assert!(!has_kana(""));
         assert!(!has_kana("100%、API。ー"));
+    }
+
+    #[test]
+    fn each_character_has_at_most_one_kind() {
+        for c in '\0'..=char::MAX {
+            let kinds = [is_hiragana(c), is_katakana(c), is_kanji(c), c == 'ー'];
+            let count = kinds.iter().filter(|&&kind| kind).count();
+            assert!(count <= 1, "{c}");
+            assert_eq!(is_japanese(c), count == 1, "{c}");
+        }
+        for (c, kind) in [
+            ('ゔ', 0),
+            ('ゖ', 0),
+            ('ゞ', 0),
+            ('ァ', 1),
+            ('ヴ', 1),
+            ('ヺ', 1),
+            ('ヾ', 1),
+            ('ｱ', 1),
+            ('ﾟ', 1),
+            ('ヶ', 2),
+            ('ヵ', 2),
+            ('々', 2),
+            ('〇', 2),
+            ('一', 2),
+            ('𠮷', 2),
+        ] {
+            assert!([is_hiragana(c), is_katakana(c), is_kanji(c)][kind], "{c}");
+        }
+        for c in ['1', '１', 'a', 'ａ', '、', '・', '゛', '○', ' ', '　', 'Ζ'] {
+            assert!(!is_japanese(c), "{c}");
+        }
     }
 
     #[test]

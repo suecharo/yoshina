@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use crate::candidate::Candidate;
-use crate::convert::is_japanese;
+use crate::kana::{is_japanese, is_kanji};
 
 /// カタカナの語と英語のつづりの表。先にある表から引く。
 ///
@@ -47,7 +47,7 @@ fn parse(source: &'static str) -> Table {
 /// カタカナの語の、英語のつづりを返す。先頭が、先に使うつづりである。表から決まらないときは、空である。
 ///
 /// 表に無い語は、表の語に分けて、つづりを空白でつなぐ。
-pub fn spellings(word: &str) -> Vec<String> {
+pub(crate) fn spellings(word: &str) -> Vec<String> {
     let rows = whole(word);
     if !rows.is_empty() {
         // 英語のつづりが無い語は、つづりが空である。語を分けない。
@@ -158,33 +158,35 @@ fn walk(
 
 /// 候補の一覧に、英語の候補を入れる。
 ///
-/// `list` の先頭は、変換で表示した表記である。表記の中のカタカナの並びが 1 つで、
-/// 並びのつづりが表から決まるときに、カタカナの並びをつづりにした候補を入れる。
+/// `list` の先頭の `leading` 個は、変換で表示した表記と、model が作った表記で、位置を変えない。
+/// 表記の中のカタカナの並びが 1 つで、並びのつづりが表から決まるときに、カタカナの並びをつづりにした候補を入れる。
+/// 変換で表示した表記から決まらないときは、model が作った表記から決める。
 /// `left` と `right` は、同じ変換の中で、左と右にある表記である。
 /// つづりと、隣のかなと漢字の間には、半角の空白を入れる。
 ///
-/// - 2 番目に、表のつづりの候補を入れる。空白を入れない候補は、すぐ後ろに入れる
+/// - `leading` 個のすぐ後ろに、表のつづりの候補を入れる。空白を入れない候補は、その次に入れる
 /// - model が作った英字だけの候補は、表のつづりと違うときに、大文字と小文字の形が同じ、表のつづりに置き換える。
 ///   model が直前の文に合わせて選んだ形の順番を、残すためである。つづりの略（「television」の「TV」）は、置き換えない
 /// - 一覧に無い形と、同じ読みの別のつづりを、末尾に足す
-pub fn add_english(list: &mut Vec<Candidate>, left: &str, right: &str) {
-    let Some(first) = list.first().map(|candidate| candidate.surface.clone()) else {
+pub(crate) fn add_english(list: &mut Vec<Candidate>, leading: usize, left: &str, right: &str) {
+    let leading = leading.min(list.len());
+    let spelled = list[..leading].iter().find_map(|candidate| {
+        let surface = candidate.surface.clone();
+        let run = katakana_run(&surface)?;
+        let found = spellings(&surface[run.clone()]);
+        (!found.is_empty()).then_some((surface, run, found))
+    });
+    let Some((surface, run, found)) = spelled else {
         return;
     };
-    let Some(run) = katakana_run(&first) else {
-        return;
-    };
-    let found = spellings(&first[run.clone()]);
-    let Some(base) = found.first() else {
-        return;
-    };
-    let frame = Frame::around(&first, run, left, right);
+    let base = &found[0];
+    let frame = Frame::around(&surface, run, left, right);
 
     let mut out: Vec<Candidate> = Vec::with_capacity(list.len() + 6);
-    out.push(list[0].clone());
+    out.extend_from_slice(&list[..leading]);
     push_new(&mut out, Candidate::new(frame.spaced(base)));
     push_new(&mut out, Candidate::new(frame.plain(base)));
-    for candidate in &list[1..] {
+    for candidate in &list[leading..] {
         let replaced = match frame.middle(&candidate.surface) {
             // model が作った、表のつづり。大文字と小文字の形は、model が作った形のままにする。
             Some(middle) if is_spelling(middle, &found) => Candidate::new(frame.spaced(middle)),
@@ -203,7 +205,7 @@ pub fn add_english(list: &mut Vec<Candidate>, left: &str, right: &str) {
 }
 
 /// 表記の中の、カタカナの語を返す。カタカナの並びが 1 つのときだけ返す。
-pub fn katakana_word(surface: &str) -> Option<&str> {
+pub(crate) fn katakana_word(surface: &str) -> Option<&str> {
     katakana_run(surface).map(|run| &surface[run])
 }
 
@@ -211,7 +213,7 @@ pub fn katakana_word(surface: &str) -> Option<&str> {
 ///
 /// `left` と `right` は、同じ変換の中で、左と右にある表記である。
 /// `spaced` のときは、つづりと、隣のかなと漢字の間に、半角の空白を入れる。
-pub fn spelled(
+pub(crate) fn spelled(
     surface: &str,
     spelling: &str,
     spaced: bool,
@@ -230,7 +232,7 @@ pub fn spelled(
 /// `confirmed` が、`surface` の中のカタカナの語を英語のつづりにした表記のときに、つづりと、空白を入れた表記かを返す。
 ///
 /// つづりの隣に、かなも漢字も無いときは、空白を入れた表記と数える。空白を入れる所が無いためである。
-pub fn spelling_of(
+pub(crate) fn spelling_of(
     surface: &str,
     confirmed: &str,
     left: &str,
@@ -351,14 +353,14 @@ fn capital(spelling: &str) -> String {
 
 /// 表記の中の、カタカナの並びの範囲（byte）を返す。並びが 1 つのときだけ返す。
 ///
-/// 「ー」は、カタカナの隣にあるときに、並びに入る。
+/// 「ー」は、カタカナの隣にあるときに、並びに入る。「3ヶ月」の「ヶ」は、漢字と同じに扱うので、入らない。
 fn katakana_run(surface: &str) -> Option<Range<usize>> {
     let mut found: Option<Range<usize>> = None;
     // 調べている並びの範囲と、並びにカタカナがあるか。
     let mut current: Option<(Range<usize>, bool)> = None;
     let ends = surface.char_indices().map(Some).chain([None]);
     for item in ends {
-        let in_run = item.is_some_and(|(_, c)| matches!(c, 'ァ'..='ヺ' | 'ー'));
+        let in_run = item.is_some_and(|(_, c)| matches!(c, 'ァ'..='ヺ' | 'ー') && !is_kanji(c));
         if let (Some((at, c)), true) = (item, in_run) {
             let (range, katakana) = current.get_or_insert((at..at, false));
             range.end = at + c.len_utf8();
@@ -399,7 +401,7 @@ mod tests {
     /// 英語の候補を入れた一覧の表記。
     fn english(surfaces: &[&str], left: &str, right: &str) -> Vec<String> {
         let mut list = listed(surfaces);
-        add_english(&mut list, left, right);
+        add_english(&mut list, 1, left, right);
         list.into_iter().map(|c| c.surface).collect()
     }
 
@@ -511,6 +513,9 @@ mod tests {
             ("本番サーバーに", "サーバー"),
             ("新しいコミットを書く", "コミット"),
             ("5kgのコメ", "コメ"),
+            // 「ヶ」「ヵ」は、漢字と同じに扱う。
+            ("3ヶ月プラン", "プラン"),
+            ("一ヵ月テスト", "テスト"),
         ] {
             let range = katakana_run(surface).unwrap_or_else(|| panic!("{surface}"));
             assert_eq!(&surface[range], run, "{surface}");
@@ -535,6 +540,34 @@ mod tests {
     }
 
     #[test]
+    fn add_english_puts_the_spelling_after_the_shown_and_the_model_surface() {
+        // 学習で替えた表記が先頭で、model が作った表記が 2 番目の一覧。
+        let after_two = |surfaces: &[&str]| -> Vec<String> {
+            let mut list = listed(surfaces);
+            add_english(&mut list, 2, "", "");
+            list.into_iter().map(|c| c.surface).collect()
+        };
+        assert_eq!(
+            after_two(&["コミット", "COMIT", "Comit", "こみっと"]),
+            [
+                "コミット",
+                "COMIT",
+                "commit",
+                "Commit",
+                "こみっと",
+                "COMMIT"
+            ]
+        );
+        // 表示した表記が英語のつづりのときは、model が作ったカタカナの表記から、ほかの形を作る。
+        assert_eq!(
+            after_two(&["commit", "コミット", "こみっと"]),
+            ["commit", "コミット", "こみっと", "Commit", "COMMIT"]
+        );
+        // どちらの表記にもカタカナの語が無いときは、入れない。
+        assert_eq!(after_two(&["機能", "昨日"]), ["機能", "昨日"]);
+    }
+
+    #[test]
     fn add_english_puts_the_spelling_second() {
         assert_eq!(
             english(&["コミット", "こみっと"], "", ""),
@@ -552,7 +585,7 @@ mod tests {
         );
         // 先頭の候補の説明は変えない。英語の候補に、説明は無い。
         let mut list = listed(&["コミット", "こみっと"]);
-        add_english(&mut list, "", "");
+        add_english(&mut list, 1, "", "");
         let descriptions: Vec<&str> = list.iter().map(|c| c.description.as_str()).collect();
         assert_eq!(descriptions, ["カタカナ", "", "ひらがな", "", ""]);
     }
@@ -773,7 +806,7 @@ mod tests {
                 }
             }
             let before = list.clone();
-            add_english(&mut list, &left, &right);
+            add_english(&mut list, 1, &left, &right);
 
             // 先頭の候補は変わらない。同じ表記は並ばない。
             prop_assert_eq!(&list[0], &before[0]);
@@ -797,7 +830,7 @@ mod tests {
             }
             // もう一度入れても、一覧は変わらない。
             let once = list.clone();
-            add_english(&mut list, &left, &right);
+            add_english(&mut list, 1, &left, &right);
             prop_assert_eq!(list, once);
         }
 

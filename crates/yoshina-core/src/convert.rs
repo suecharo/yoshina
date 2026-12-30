@@ -1,9 +1,10 @@
 //! 読みを model に渡して、表記を作る。
 
-use crate::kana::to_katakana;
+use crate::kana::{is_japanese, is_kanji, is_katakana, to_katakana};
 use crate::model::{Model, ModelError};
 use crate::number::{is_kanji_form, kanji_numeral};
-use crate::segment::{adds_digits, drop_added_marks, made_digits, made_marks};
+use crate::segment::{adds_digits, drop_added_marks, made_digits, made_marks, misread_numbers};
+use crate::symbol::to_halfwidth_digits;
 
 /// 候補の一覧に並べる、変換で表示した表記と model が作った候補の数の上限。
 pub const CANDIDATE_COUNT: usize = 8;
@@ -57,19 +58,17 @@ pub fn convert(model: &mut dyn Model, context: &str, reading: &str) -> String {
 ///
 /// model が足した記号を消す。model がかなから作った記号のうち、変換で表示する表記に使わない記号を、かなに戻す。
 /// model が読みに無い数字を足したときは、model の候補の中から、足していない表記を選ぶ。
-/// かなで打った数を、漢数字にする。
+/// model が値を誤った数を、読みの値に直す。かなで打った数を、漢数字にする。
 /// 数字を足していない候補が無いときは、数字を足した表記を返す。呼ぶ側が `accepted` で確かめる。
 fn convert_part(model: &mut dyn Model, context: &str, reading: &str) -> String {
-    let surface = convert_long(model, context, reading);
+    let (surface, divided) = convert_long(model, context, reading);
     // model の候補。使うときに、1 回だけ作る。
-    let mut listed: Option<Vec<String>> = None;
+    // 読みを分けて渡したときは、全体の候補も長さの error になるので、作らない。
+    let mut listed: Option<Vec<String>> = divided.then(Vec::new);
     let surface = if adds_marks(reading, &surface) {
         let cleaned = drop_added_marks(reading, &surface);
-        let candidates = listed.insert(
-            model
-                .candidates(context, reading, CANDIDATE_COUNT)
-                .unwrap_or_default(),
-        );
+        let candidates =
+            listed.get_or_insert_with(|| made_by(model, context, reading, CANDIDATE_COUNT));
         // 漢字の隣の記号は、読みに当たるかが、文字の当て方では決まらない。
         // model は、記号を足した表記を作るときに、記号が無い表記も候補にする。
         // 記号を消した表記が候補に無いときは、消した記号を、model がかなから作った記号と見て、表記を使わない。
@@ -86,24 +85,20 @@ fn convert_part(model: &mut dyn Model, context: &str, reading: &str) -> String {
     } else {
         surface
     };
-    let surface = restore_marks(reading, surface);
+    let surface = correct_numbers(reading, restore_marks(reading, surface));
     let added = adds_digits(reading, &surface);
     if !added && kana_numbers(reading, &surface).is_empty() {
         return surface;
     }
     let listed: Vec<String> = listed
-        .unwrap_or_else(|| {
-            model
-                .candidates(context, reading, CANDIDATE_COUNT)
-                .unwrap_or_default()
-        })
+        .unwrap_or_else(|| made_by(model, context, reading, CANDIDATE_COUNT))
         .into_iter()
         .filter(|candidate| !adds_marks(reading, candidate))
         .map(|candidate| restore_marks(reading, candidate))
         .collect();
     let surface = if added {
         match listed.iter().find(|candidate| accepted(reading, candidate)) {
-            Some(candidate) => candidate.clone(),
+            Some(candidate) => correct_numbers(reading, candidate.clone()),
             None => return surface,
         }
     } else {
@@ -115,6 +110,37 @@ fn convert_part(model: &mut dyn Model, context: &str, reading: &str) -> String {
         .into_iter()
         .find(|candidate| is_kanji_form(&surface, &made, candidate))
         .unwrap_or_else(|| rewrite_numbers(&surface, &made))
+}
+
+/// model が作った候補を、確率の高い順に返す。model が error を返したときは、空を返す。
+///
+/// 候補の中の、model がかなから作った全角の数字は、半角にする。
+fn made_by(model: &mut dyn Model, context: &str, reading: &str, count: usize) -> Vec<String> {
+    model
+        .candidates(context, reading, count)
+        .unwrap_or_default()
+        .iter()
+        .map(|candidate| halfwidth_made_digits(reading, candidate))
+        .collect()
+}
+
+/// model がかなから作った全角の数字を、半角にする。
+///
+/// yoshina が変換する読みの中の数字は、半角である。読みに全角の数字があるときは、
+/// 打った数字と見分けられないので、変えない。
+fn halfwidth_made_digits(reading: &str, surface: &str) -> String {
+    if reading.contains(|c| ('０'..='９').contains(&c)) {
+        return surface.to_owned();
+    }
+    to_halfwidth_digits(surface)
+}
+
+/// `surface` の中の、読みと値が違う数を、読みの値の、半角の数字にする。
+fn correct_numbers(reading: &str, mut surface: String) -> String {
+    for one in misread_numbers(reading, &surface).into_iter().rev() {
+        surface.replace_range(one.range, &one.value.to_string());
+    }
+    surface
 }
 
 /// 表記の中の、漢数字にする数字の並びを、範囲（byte）で返す。
@@ -145,15 +171,14 @@ fn rewrite_numbers(surface: &str, made: &[std::ops::Range<usize>]) -> String {
     if made.iter().any(|range| range.len() > REWRITTEN_DIGITS) {
         return surface.to_owned();
     }
-    let is_kanji = |c: char| is_japanese(c) && !is_kana(c);
-    let is_katakana = |c: char| is_kana(c) && !matches!(c, 'ぁ'..='ゖ' | 'ゝ' | 'ゞ');
     let mut rewritten = String::with_capacity(surface.len());
     let mut start = 0;
     for range in made {
         let digits = &surface[range.clone()];
         let left = surface[..range.start].chars().next_back();
         let right = surface[range.end..].chars().next();
-        let counted = right.is_some_and(is_kanji) && !left.is_some_and(is_katakana);
+        let counted =
+            right.is_some_and(is_kanji) && !left.is_some_and(|c| is_katakana(c) || c == 'ー');
         let kanji = if counted { kanji_numeral(digits) } else { None };
         rewritten.push_str(&surface[start..range.start]);
         rewritten.push_str(kanji.as_deref().unwrap_or(digits));
@@ -161,12 +186,6 @@ fn rewrite_numbers(surface: &str, made: &[std::ops::Range<usize>]) -> String {
     }
     rewritten.push_str(&surface[start..]);
     rewritten
-}
-
-/// かなか。「1ヶ月」の「ヶ」は、漢字と同じに扱うので、かなに数えない。
-fn is_kana(c: char) -> bool {
-    matches!(c, 'ぁ'..='ゖ' | 'ゝ' | 'ゞ' | 'ァ'..='ヺ' | 'ー' | 'ヽ' | 'ヾ' | 'ｦ'..='ﾟ')
-        && !matches!(c, 'ヶ' | 'ヵ')
 }
 
 /// model がかなから作った記号のうち、変換で表示する表記に使わない記号を、かなに戻す。
@@ -205,37 +224,39 @@ fn adds_marks(reading: &str, surface: &str) -> bool {
 /// model の候補を、そのまま候補の一覧に並べるか。
 ///
 /// 読みの中の数字、記号、英字が同じ順番で並んでいない候補、model が読みに無い数字を足した候補、
-/// 読みのどの文字にも当たらない記号がある候補、読みの一部だけが記号になった候補、
-/// かなが句読点になった候補は、並べない。
+/// 読みと値が違う数がある候補、読みのどの文字にも当たらない記号がある候補、
+/// 読みの一部だけが記号になった候補、かなが句読点になった候補は、並べない。
 fn listed_as_is(reading: &str, candidate: &str) -> bool {
-    accepted(reading, candidate) && !adds_marks(reading, candidate) && listable(reading, candidate)
+    accepted(reading, candidate)
+        && misread_numbers(reading, candidate)
+            .iter()
+            .all(|one| one.joined)
+        && !adds_marks(reading, candidate)
+        && listable(reading, candidate)
 }
 
 /// 候補の一覧に並べる表記を作る。
 ///
-/// 先頭は `first` である。変換で最初に表示した表記を渡す。続けて、model の候補を、確率の高い順に並べる。
-/// `first` と model の候補は、合わせて `count` 個までである。最後に、ひらがなの表記とカタカナの表記を並べる。
+/// 先頭は `leading` の表記である。変換で最初に表示した表記と、違うときは model が作った表記を渡す。
+/// 続けて、model の候補を、確率の高い順に並べる。`leading` と model の候補は、合わせて `count` 個までである。最後に、ひらがなの表記とカタカナの表記を並べる。
 /// 同じ表記は、先に出たほうだけを並べる。読みの中の数字、記号、英字が同じ順番で並んでいない候補、
 /// model が読みに無い数字を足した候補、読みの一部だけが記号になった候補、かなが句読点になった候補は、並べない。
 /// 読みのどの文字にも当たらない記号がある候補も、並べない。記号を消した表記は、model の別の候補として並ぶ。
-pub fn candidates(
+pub(crate) fn candidates(
     model: &mut dyn Model,
     context: &str,
     reading: &str,
-    first: &str,
+    leading: &[&str],
     count: usize,
 ) -> Vec<String> {
-    let mut list = vec![first.to_owned()];
+    let mut list: Vec<String> = leading.iter().map(|&surface| surface.to_owned()).collect();
     // かなも漢字も無い読みは、表記が 1 つしか無い。
     if !reading.chars().any(is_japanese) {
         push_new(&mut list, reading);
         return list;
     }
     if count > 1 {
-        for candidate in model
-            .candidates(context, reading, count)
-            .unwrap_or_default()
-        {
+        for candidate in made_by(model, context, reading, count) {
             if list.len() >= count {
                 break;
             }
@@ -258,39 +279,27 @@ fn push_new(list: &mut Vec<String>, candidate: &str) {
 
 /// 読みを model に渡す。model が長さの error を返すと、読みを 2 つに分けて、左から順に渡す。
 ///
+/// 表記と、読みを分けて渡したかを返す。表記の中の、model がかなから作った全角の数字は、半角にする。
 /// 右の部分を渡すときは、左の部分の表記を、直前の文の後ろに足す。
 /// かなも漢字も無い読みは、model に渡さない。
-fn convert_long(model: &mut dyn Model, context: &str, reading: &str) -> String {
+fn convert_long(model: &mut dyn Model, context: &str, reading: &str) -> (String, bool) {
     if !reading.chars().any(is_japanese) {
-        return reading.to_owned();
+        return (reading.to_owned(), false);
     }
     match model.convert(context, reading) {
-        Ok(surface) if !surface.is_empty() => surface,
-        Ok(_) => reading.to_owned(),
+        Ok(surface) if !surface.is_empty() => (halfwidth_made_digits(reading, &surface), false),
+        Ok(_) => (reading.to_owned(), false),
         Err(ModelError::TooLong) => {
             let Some(at) = split_point(reading) else {
-                return reading.to_owned();
+                return (reading.to_owned(), true);
             };
             let (left, right) = reading.split_at(at);
-            let mut surface = convert_long(model, context, left);
+            let (mut surface, _) = convert_long(model, context, left);
             let context = format!("{context}{surface}");
-            surface.push_str(&convert_long(model, &context, right));
-            surface
+            surface.push_str(&convert_long(model, &context, right).0);
+            (surface, true)
         }
     }
-}
-
-/// model が読みから作る文字（かなと漢字）か。数字、記号、英字は偽である。
-pub(crate) fn is_japanese(c: char) -> bool {
-    matches!(c,
-        'ぁ'..='ゖ' | 'ゝ' | 'ゞ'
-        | 'ァ'..='ヺ' | 'ー' | 'ヽ' | 'ヾ'
-        | 'ｦ'..='ﾟ'
-        | '々' | '〆' | '〇'
-        | '\u{3400}'..='\u{4dbf}'
-        | '\u{4e00}'..='\u{9fff}'
-        | '\u{f900}'..='\u{faff}'
-        | '\u{20000}'..='\u{3ffff}')
 }
 
 fn starts_with_digit(text: &str) -> bool {
@@ -612,6 +621,112 @@ mod tests {
         );
     }
 
+    /// 読みごとに決めた表記を返して、候補に `listed` を返す model。
+    fn amounts(listed: &[&str]) -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        Fake::new(|_, reading| {
+            Ok(replace_words(
+                reading,
+                &[
+                    ("にひゃくはちえん", "2008円"),
+                    ("ごひゃくはちえん", "五百円"),
+                    ("いちまんごひゃくえん", "1500円"),
+                    ("（いち）", "（１）"),
+                    ("さんねんくがつ", "３年九月"),
+                ],
+            ))
+        })
+        .listing(listed)
+    }
+
+    #[test]
+    fn convert_number_with_another_value_becomes_the_value_of_the_reading() {
+        // 同じ値の漢数字の候補があるときは、その候補にする。
+        for (reading, listed, expected) in [
+            (
+                "にひゃくはちえん",
+                ["2008円", "208円", "二百八円"],
+                "二百八円",
+            ),
+            (
+                "ごひゃくはちえん",
+                ["五百円", "500円", "五百八円"],
+                "五百八円",
+            ),
+            (
+                "いちまんごひゃくえん",
+                ["1500円", "一万五百円", "13500円"],
+                "一万五百円",
+            ),
+        ] {
+            assert_eq!(convert(&mut amounts(&listed), "", reading), expected);
+        }
+        // 候補に無いときは、3 桁までの数を漢数字にして、4 桁以上の数を半角の数字にする。
+        for (reading, expected) in [
+            ("にひゃくはちえん", "二百八円"),
+            ("いちまんごひゃくえん", "10500円"),
+        ] {
+            assert_eq!(convert(&mut amounts(&[]), "", reading), expected);
+        }
+    }
+
+    #[test]
+    fn candidates_have_no_number_with_another_value() {
+        let mut model = amounts(&["2008円", "208円", "二百八円", "に108円", "に百八円"]);
+        assert_eq!(
+            candidates(&mut model, "", "にひゃくはちえん", &["二百八円"], 8),
+            [
+                "二百八円",
+                "208円",
+                "に108円",
+                "に百八円",
+                "にひゃくはちえん",
+                "ニヒャクハチエン"
+            ]
+        );
+    }
+
+    #[test]
+    fn word_that_reads_like_a_number_is_shown_as_the_number_and_stays_in_the_list() {
+        let mut model =
+            Fake::new(|_, _| Ok("八幡五百円".to_owned())).listing(&["八幡五百円", "八万五百円"]);
+        assert_eq!(
+            convert(&mut model, "", "はちまんごひゃくえん"),
+            "八万五百円"
+        );
+        assert_eq!(
+            candidates(&mut model, "", "はちまんごひゃくえん", &["八万五百円"], 8)[..2],
+            ["八万五百円", "八幡五百円"]
+        );
+    }
+
+    #[test]
+    fn fullwidth_digits_made_from_kana_are_handled_like_halfwidth_digits() {
+        let mut model = amounts(&["（１）", "（一）", "（いち）"]);
+        assert_eq!(convert(&mut model, "", "（いち）"), "（一）");
+        assert_eq!(
+            candidates(&mut model, "", "（いち）", &["（一）"], 8),
+            ["（一）", "（1）", "（いち）", "（イチ）"]
+        );
+        assert_eq!(convert(&mut amounts(&[]), "", "さんねんくがつ"), "三年九月");
+        // 読みにある全角の数字は、変えない。
+        let mut same = Fake::new(|_, reading| Ok(reading.replace("かい", "回")));
+        assert_eq!(convert(&mut same, "", "１かい"), "１回");
+    }
+
+    #[test]
+    fn convert_long_reading_does_not_ask_for_candidates_that_do_not_fit() {
+        // 3 文字までの読みを変換して、「ひゃく」を「100」にする model。読みの全体の候補は、長さの error になる。
+        let mut model = Fake::new(|_, reading| {
+            if reading.chars().count() > 3 {
+                return Err(ModelError::TooLong);
+            }
+            Ok(reading.replace("ひゃく", "100").replace("えん", "円"))
+        })
+        .failing_to_list();
+        assert_eq!(convert(&mut model, "", "ひゃくえん。"), "百円。");
+        assert!(model.list_calls.is_empty());
+    }
+
     #[test]
     fn convert_long_reading_is_split_again_until_every_part_fits() {
         let mut model = limited(3);
@@ -871,12 +986,18 @@ mod tests {
     fn candidates_with_part_of_the_reading_made_into_marks_are_not_listed() {
         let mut model = lister(&["困る", "コ○", "コマル", "こ○", "小○"]);
         assert_eq!(
-            candidates(&mut model, "", "こまる", "困る", CANDIDATE_COUNT),
+            candidates(&mut model, "", "こまる", &["困る"], CANDIDATE_COUNT),
             ["困る", "コマル", "こまる"]
         );
         let mut model = lister(&["かけるなら", "×なら", "書けるなら", "🐱なら"]);
         assert_eq!(
-            candidates(&mut model, "", "かけるなら", "かけるなら", CANDIDATE_COUNT),
+            candidates(
+                &mut model,
+                "",
+                "かけるなら",
+                &["かけるなら"],
+                CANDIDATE_COUNT
+            ),
             ["かけるなら", "書けるなら", "カケルナラ"]
         );
     }
@@ -885,19 +1006,25 @@ mod tests {
     fn candidates_with_the_whole_reading_made_into_marks_are_listed() {
         let mut model = lister(&["×", "カケル", "書ける"]);
         assert_eq!(
-            candidates(&mut model, "", "かける", "×", CANDIDATE_COUNT),
+            candidates(&mut model, "", "かける", &["×"], CANDIDATE_COUNT),
             ["×", "カケル", "書ける", "かける"]
         );
         // 絵文字も、読みの全体が絵文字になった候補は並べる。
         let mut model = lister(&["猫", "🐱", "🐈"]);
         assert_eq!(
-            candidates(&mut model, "", "ねこ", "猫", CANDIDATE_COUNT),
+            candidates(&mut model, "", "ねこ", &["猫"], CANDIDATE_COUNT),
             ["猫", "🐱", "🐈", "ねこ", "ネコ"]
         );
         // 「%」は、数字や語につないだ候補も並べる。
         let mut model = lister(&["100パーセント", "百パーセント", "百%"]);
         assert_eq!(
-            candidates(&mut model, "", "ひゃくぱーせんと", "100%", CANDIDATE_COUNT),
+            candidates(
+                &mut model,
+                "",
+                "ひゃくぱーせんと",
+                &["100%"],
+                CANDIDATE_COUNT
+            ),
             [
                 "100%",
                 "100パーセント",
@@ -913,17 +1040,17 @@ mod tests {
     fn candidates_with_punctuation_made_from_kana_are_not_listed() {
         let mut model = lister(&["望ましい", "、ぞましい", "臨ましい"]);
         assert_eq!(
-            candidates(&mut model, "", "のぞましい", "望ましい", CANDIDATE_COUNT),
+            candidates(&mut model, "", "のぞましい", &["望ましい"], CANDIDATE_COUNT),
             ["望ましい", "臨ましい", "のぞましい", "ノゾマシイ"]
         );
         let mut model = lister(&["()", "()!)", "カッコ", "()!", "括弧"]);
         assert_eq!(
-            candidates(&mut model, "", "かっこ", "()", CANDIDATE_COUNT),
+            candidates(&mut model, "", "かっこ", &["()"], CANDIDATE_COUNT),
             ["()", "カッコ", "括弧", "かっこ"]
         );
         let mut model = lister(&["うん？", "う？", "運？"]);
         assert_eq!(
-            candidates(&mut model, "", "うん？", "うん？", CANDIDATE_COUNT),
+            candidates(&mut model, "", "うん？", &["うん？"], CANDIDATE_COUNT),
             ["うん？", "運？", "ウン？"]
         );
     }
@@ -1005,7 +1132,7 @@ mod tests {
     fn candidates_with_added_digits_are_not_listed() {
         let mut model = repeater(&["1回1回", "1回", "1回2回", "1階"]);
         assert_eq!(
-            candidates(&mut model, "", "1かい", "1回", CANDIDATE_COUNT),
+            candidates(&mut model, "", "1かい", &["1回"], CANDIDATE_COUNT),
             ["1回", "1階", "1かい", "1カイ"]
         );
     }
@@ -1025,7 +1152,7 @@ mod tests {
         let mut model = counter(&["1回", "一回", "1階"]);
         let first = convert(&mut model, "", "いっかい");
         assert_eq!(
-            candidates(&mut model, "", "いっかい", &first, CANDIDATE_COUNT),
+            candidates(&mut model, "", "いっかい", &[&first], CANDIDATE_COUNT),
             ["一回", "1回", "1階", "いっかい", "イッカイ"]
         );
     }
@@ -1039,7 +1166,7 @@ mod tests {
     fn candidates_start_with_the_first_surface_and_end_with_kana() {
         let mut model = lister(&["昨日", "機能", "帰納", "紀の", "木野"]);
         assert_eq!(
-            candidates(&mut model, "直前の文", "きのう", "昨日", 4),
+            candidates(&mut model, "直前の文", "きのう", &["昨日"], 4),
             ["昨日", "機能", "帰納", "紀の", "きのう", "キノウ"]
         );
         assert_eq!(
@@ -1053,7 +1180,7 @@ mod tests {
     fn candidates_first_surface_outside_the_model_list_counts_as_one() {
         let mut model = lister(&["下", "舌", "仕立", "した"]);
         assert_eq!(
-            candidates(&mut model, "", "した", "した", 3),
+            candidates(&mut model, "", "した", &["した"], 3),
             ["した", "下", "舌", "シタ"]
         );
     }
@@ -1062,13 +1189,13 @@ mod tests {
     fn candidates_same_surface_is_listed_once() {
         let mut model = lister(&["きのう", "機能", "キノウ", "機能", "昨日"]);
         assert_eq!(
-            candidates(&mut model, "", "きのう", "機能", 5),
+            candidates(&mut model, "", "きのう", &["機能"], 5),
             ["機能", "きのう", "キノウ", "昨日"]
         );
         // 変換した表記が、ひらがなの表記と同じとき。
         let mut model = lister(&["した"]);
         assert_eq!(
-            candidates(&mut model, "", "した", "した", 5),
+            candidates(&mut model, "", "した", &["した"], 5),
             ["した", "シタ"]
         );
     }
@@ -1077,7 +1204,7 @@ mod tests {
     fn candidates_that_change_typed_characters_are_not_listed() {
         let mut model = lister(&["100円", "10円", "100縁", "百円", "１００円", "", "1000円"]);
         assert_eq!(
-            candidates(&mut model, "", "100えん", "100円", 8),
+            candidates(&mut model, "", "100えん", &["100円"], 8),
             ["100円", "100縁", "100えん", "100エン"]
         );
     }
@@ -1093,19 +1220,19 @@ mod tests {
             "新しい！？",
         ]);
         assert_eq!(
-            candidates(&mut model, "", "あたらしい", "新しい", 8),
+            candidates(&mut model, "", "あたらしい", &["新しい"], 8),
             ["新しい", "アタラシイ", "あたらしい"]
         );
         // 漢字の隣の記号を消した表記（「山」）は、読みの一部が無い。
         let mut model = lister(&["丸山", "○山", "円山"]);
         assert_eq!(
-            candidates(&mut model, "", "まるやま", "丸山", 8),
+            candidates(&mut model, "", "まるやま", &["丸山"], 8),
             ["丸山", "円山", "まるやま", "マルヤマ"]
         );
         // 読みに打った記号は残る。
         let mut model = lister(&["本当？", "本当?", "本当？。"]);
         assert_eq!(
-            candidates(&mut model, "", "ほんとう？", "本当？", 8),
+            candidates(&mut model, "", "ほんとう？", &["本当？"], 8),
             ["本当？", "ほんとう？", "ホントウ？"]
         );
     }
@@ -1114,7 +1241,7 @@ mod tests {
     fn candidates_model_error_leaves_the_first_surface_and_kana() {
         let mut model = lister(&[]).failing_to_list();
         assert_eq!(
-            candidates(&mut model, "", "きのう", "昨日", 5),
+            candidates(&mut model, "", "きのう", &["昨日"], 5),
             ["昨日", "きのう", "キノウ"]
         );
     }
@@ -1124,7 +1251,7 @@ mod tests {
         for count in [0, 1] {
             let mut model = lister(&["機能", "帰納"]);
             assert_eq!(
-                candidates(&mut model, "", "きのう", "昨日", count),
+                candidates(&mut model, "", "きのう", &["昨日"], count),
                 ["昨日", "きのう", "キノウ"]
             );
             assert!(model.list_calls.is_empty());
@@ -1134,8 +1261,8 @@ mod tests {
     #[test]
     fn candidates_reading_without_kana_has_only_the_reading() {
         let mut model = lister(&["別の文字"]);
-        assert_eq!(candidates(&mut model, "", "100", "100", 5), ["100"]);
-        assert_eq!(candidates(&mut model, "", "API", "API", 5), ["API"]);
+        assert_eq!(candidates(&mut model, "", "100", &["100"], 5), ["100"]);
+        assert_eq!(candidates(&mut model, "", "API", &["API"], 5), ["API"]);
         assert!(model.list_calls.is_empty());
     }
 
@@ -1239,7 +1366,7 @@ mod tests {
             let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
             let mut model = lister(&listed);
             let first = to_katakana(&reading);
-            let list = candidates(&mut model, "", &reading, &first, count);
+            let list = candidates(&mut model, "", &reading, &[&first], count);
             prop_assert_eq!(&list[0], &first);
             prop_assert!(list.len() <= count.max(1) + 2);
             prop_assert!(list.contains(&reading));

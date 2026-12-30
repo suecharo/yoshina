@@ -371,11 +371,6 @@ impl Gguf {
         }
     }
 
-    /// 設定の値を返す。
-    pub fn value(&self, key: &str) -> Option<&Value> {
-        self.metadata.get(key)
-    }
-
     /// 0 以上の整数の設定を返す。
     pub fn unsigned(&self, key: &str) -> Result<usize, GgufError> {
         match self.metadata.get(key) {

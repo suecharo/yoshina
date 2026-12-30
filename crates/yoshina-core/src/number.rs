@@ -146,24 +146,63 @@ fn unit_value(c: char) -> Option<u128> {
 }
 
 /// 位取りで書いた漢数字の値。位取りの書き方でないときは `None` を返す。
+fn positional_value(kanji: &str) -> Option<u128> {
+    if kanji.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    mixed_value(kanji)
+}
+
+/// 数字の並びに使う文字か。半角の数字と、漢数字である。
+pub(crate) fn is_number_char(c: char) -> bool {
+    c.is_ascii_digit() || digit_value(c).is_some() || unit_value(c).is_some()
+}
+
+/// 表記の中の数の値。半角の数字、位取りの漢数字、数字を 1 文字ずつ書いた漢数字（「二〇二六」）を読む。
+///
+/// 値が決まらない並びは、`None` を返す。
+pub(crate) fn written_value(text: &str) -> Option<u128> {
+    let digits: Option<String> = text
+        .chars()
+        .map(|c| digit_value(c).and_then(|value| char::from_digit(value, 10)))
+        .collect();
+    match digits {
+        Some(digits) if !digits.starts_with('0') => digits.parse().ok(),
+        _ => mixed_value(text),
+    }
+}
+
+/// 半角の数字と、位取りで書いた漢数字の並びの値（「2008」「二百八」「1万2千」）。
 ///
 /// 「十」「百」「千」の左の数字は省ける（「百」は 100）。「万」「億」「兆」の左の数は省けない。
-/// 位は、大きい順に、1 回ずつ並ぶ。
-fn positional_value(kanji: &str) -> Option<u128> {
+/// 位は、大きい順に、1 回ずつ並ぶ。値が決まらない並び（「007」「万三千」「二三」）は、`None` を返す。
+fn mixed_value(text: &str) -> Option<u128> {
     let mut total: u128 = 0;
     // 「万」「億」「兆」で区切った、今の区切りの値。
     let mut section: u128 = 0;
-    // 位の左に置いた 1 から 9 の数字。
-    let mut digit: Option<u128> = None;
+    // 位の左に置いた数。漢数字は 1 から 9 で、半角の数字は、続いた並びの値である。
+    let mut left: Option<u128> = None;
     // 最後に出た位。次の位は、これより小さい。
     let mut last_small = u128::MAX;
     let mut last_large = u128::MAX;
-    for c in kanji.chars() {
-        if let Some(value) = digit_value(c) {
-            if value == 0 || digit.is_some() {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits > 0 {
+            let run = &rest[..digits];
+            if left.is_some() || run.starts_with('0') {
                 return None;
             }
-            digit = Some(u128::from(value));
+            left = Some(run.parse().ok()?);
+            rest = &rest[digits..];
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        if let Some(value) = digit_value(c) {
+            if value == 0 || left.is_some() {
+                return None;
+            }
+            left = Some(u128::from(value));
             continue;
         }
         let unit = unit_value(c)?;
@@ -172,23 +211,89 @@ fn positional_value(kanji: &str) -> Option<u128> {
                 return None;
             }
             last_small = unit;
-            section += digit.take().unwrap_or(1) * unit;
+            section += left.take().unwrap_or(1).checked_mul(unit)?;
         } else {
             if unit >= last_large {
                 return None;
             }
             last_large = unit;
-            section += digit.take().unwrap_or(0);
+            section += left.take().unwrap_or(0);
             if section == 0 {
                 return None;
             }
-            total += section * unit;
+            total += section.checked_mul(unit)?;
             section = 0;
             last_small = u128::MAX;
         }
     }
-    let value = total + section + digit.unwrap_or(0);
+    let value = total + section + left.unwrap_or(0);
     (value > 0).then_some(value)
+}
+
+/// 数を読むかなと、同じ意味の漢数字。先頭が同じものは、長いほうを先に書く。
+///
+/// 「っ」で終わる形は、数える語の左の形である（「いっかい」「ひゃっこ」）。
+const KANA_NUMERALS: [(&str, &str); 31] = [
+    ("いち", "一"),
+    ("いっ", "一"),
+    ("に", "二"),
+    ("さん", "三"),
+    ("よん", "四"),
+    ("よっ", "四"),
+    ("よ", "四"),
+    ("しち", "七"),
+    ("し", "四"),
+    ("ご", "五"),
+    ("ろく", "六"),
+    ("ろっ", "六"),
+    ("なな", "七"),
+    ("はち", "八"),
+    ("はっ", "八"),
+    ("きゅう", "九"),
+    ("く", "九"),
+    ("じゅう", "十"),
+    ("じゅっ", "十"),
+    ("じっ", "十"),
+    ("ひゃく", "百"),
+    ("びゃく", "百"),
+    ("ぴゃく", "百"),
+    ("ひゃっ", "百"),
+    ("びゃっ", "百"),
+    ("ぴゃっ", "百"),
+    ("せん", "千"),
+    ("ぜん", "千"),
+    ("まん", "万"),
+    ("おく", "億"),
+    ("ちょう", "兆"),
+];
+
+/// 読みの全体が、位取りの数の読みのときに、その値を返す（「にひゃくはち」は 208）。
+///
+/// 数える語と一緒に使う別の読み（「ふた」「はつ」）と、数字を 1 つずつ読む読み（「にさん」）は、`None` を返す。
+pub(crate) fn kana_value(reading: &str) -> Option<u128> {
+    mixed_value(&kanji_numerals(reading)?)
+}
+
+/// 読みの全体が、`value` の読みか。数字を 1 つずつ読む読み（「にさんにち」の「23日」の「にさん」）でもよい。
+pub(crate) fn reads_as(reading: &str, value: u128) -> bool {
+    let Some(kanji) = kanji_numerals(reading) else {
+        return false;
+    };
+    mixed_value(&kanji) == Some(value) || written_value(&kanji) == Some(value)
+}
+
+/// 数の読みを、同じ順番の漢数字の並びにする（「にひゃくはち」は「二百八」）。数の読みでない所があると、`None` を返す。
+fn kanji_numerals(reading: &str) -> Option<String> {
+    let mut kanji = String::new();
+    let mut rest = reading;
+    while !rest.is_empty() {
+        let (kana, numeral) = KANA_NUMERALS
+            .iter()
+            .find(|(kana, _)| rest.starts_with(kana))?;
+        kanji.push_str(numeral);
+        rest = &rest[kana.len()..];
+    }
+    Some(kanji)
 }
 
 #[cfg(test)]
@@ -257,6 +362,66 @@ mod tests {
             ("100010000", "一万一億"),
         ] {
             assert!(!same_number(digits, kanji), "{digits} {kanji}");
+        }
+    }
+
+    #[test]
+    fn written_value_reads_digits_kanji_numerals_and_both() {
+        for (text, value) in [
+            ("2008", 2008),
+            ("二百八", 208),
+            ("1万2千", 12_000),
+            ("一万2500", 12_500),
+            ("2千5百", 2500),
+            ("100万", 1_000_000),
+            ("1億2000万", 120_000_000),
+            ("二〇二六", 2026),
+            ("一〇〇", 100),
+            ("二三", 23),
+        ] {
+            assert_eq!(written_value(text), Some(value), "{text}");
+        }
+        for text in ["", "0", "〇", "007", "〇七", "万三千", "百千", "3二", "円"] {
+            assert_eq!(written_value(text), None, "{text}");
+        }
+        // 大きすぎる数でも、止まらない。
+        assert_eq!(written_value(&"9".repeat(60)), None);
+        assert_eq!(written_value(&format!("{}万", "9".repeat(38))), None);
+    }
+
+    #[test]
+    fn kana_value_reads_the_positional_readings() {
+        for (reading, value) in [
+            ("いち", 1),
+            ("ご", 5),
+            ("じゅう", 10),
+            ("じゅうよっ", 14),
+            ("しちじゅうしち", 77),
+            ("ひゃっ", 100),
+            ("にひゃくはち", 208),
+            ("さんびゃくろくじゅうご", 365),
+            ("ろっぴゃくに", 602),
+            ("せん", 1000),
+            ("いっせん", 1000),
+            ("さんぜんはっぴゃく", 3800),
+            ("いちまんごひゃく", 10_500),
+            ("じゅうにまんさんぜん", 123_000),
+            ("いっちょう", 1_000_000_000_000),
+        ] {
+            assert_eq!(kana_value(reading), Some(value), "{reading}");
+        }
+        for reading in [
+            "",
+            "ふた",
+            "はつ",
+            "にさん",
+            "まん",
+            "ひゃくえん",
+            "ぜろ",
+            "3まん",
+            "っ",
+        ] {
+            assert_eq!(kana_value(reading), None, "{reading}");
         }
     }
 

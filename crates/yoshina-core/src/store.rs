@@ -5,10 +5,11 @@
 //! 予測の候補は、1 つの file で、確定のたびに、覚える組ごとに 1 行を足す。
 //! 起動のときに読むのは、覚えた内容の file と、予測の候補の file である。
 
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::date::Date;
 use crate::learning::{Event, KEEP_SECONDS};
 
 /// 覚えた内容の file の名前。
@@ -97,73 +98,108 @@ pub(crate) fn field(text: &str) -> String {
     text.replace(['\t', '\n', '\r'], " ")
 }
 
-/// 1970-01-01 から数えた日数を、西暦の年、月、日にする。
-fn civil(days: u64) -> (u64, u64, u64) {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let day_of_era = z % 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    (year, month, day)
-}
-
 /// 確定の記録の file の名前。日は、協定世界時で数える。
 fn record_name(time: u64) -> String {
-    let (year, month, day) = civil(time / DAY_SECONDS);
-    format!("{year:04}-{month:02}-{day:02}{RECORD_SUFFIX}")
+    let day = Date::from_days((time / DAY_SECONDS) as i64);
+    format!("{}{RECORD_SUFFIX}", day.hyphenated())
+}
+
+/// `dir` が無いときに、本人だけが読み書きできる権限で作る。
+fn create_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// `options` で file を開く。file を作るときは、本人だけが読み書きできる権限にする。
+fn open_private(options: &mut OpenOptions, path: &Path) -> std::io::Result<File> {
+    options.create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// file が、改行で終わらないか。書いている途中で止まると、改行で終わらない行が残る。
+fn ends_without_newline(file: &mut File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
+/// `path` の file を読み、1 行ごとに `each` に渡す。file にあった行の数を返す。
+///
+/// UTF-8 でない行は渡さない。file の全体を memory に持たずに、1 行ずつ読む。
+/// file を読めなくなったら、そこで止まる。
+fn each_line(path: &Path, mut each: impl FnMut(&str)) -> usize {
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    let mut file = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut lines = 0;
+    while file.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        lines += 1;
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        if let Ok(text) = std::str::from_utf8(text) {
+            each(text);
+        }
+        line.clear();
+    }
+    lines
 }
 
 impl Store {
     /// `dir` を、学習の data を置く dir として使う。dir が無いときは、本人だけが読み書きできる権限で作る。
     pub fn open(dir: &Path) -> std::io::Result<Store> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(dir)?;
+        create_dir(dir)?;
         Ok(Store {
             dir: dir.to_owned(),
         })
     }
 
-    /// `name` の file の末尾に、1 行を足す。file が無いときは、本人だけが読み書きできる権限で作る。
+    /// `name` の file の末尾に、1 行を足す。file か dir が無いときは、作る。
     ///
+    /// file が改行で終わらないときは、先に改行を足す。途中で止まった行に、続けて書かないためである。
     /// disk に書き終わるのを待たない。待つと、key を処理する時間が、数 ms 延びるためである。
     fn append(&self, name: &str, line: &str) -> std::io::Result<()> {
+        let path = self.dir.join(name);
         let mut options = OpenOptions::new();
-        options.append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(self.dir.join(name))?;
-        file.write_all(format!("{line}\n").as_bytes())
+        options.read(true).append(true);
+        let mut file = match open_private(&mut options, &path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                create_dir(&self.dir)?;
+                open_private(&mut options, &path)?
+            }
+            opened => opened?,
+        };
+        let start = if ends_without_newline(&mut file)? {
+            "\n"
+        } else {
+            ""
+        };
+        file.write_all(format!("{start}{line}\n").as_bytes())
     }
 
     /// `name` の file を、`text` で書き直す。途中で止まっても、元の file が残るように、別の file に書いてから置き換える。
+    ///
+    /// disk に書き終わるのを待ってから置き換える。待たないと、電源が切れたときに、空の file が残ることがある。
     fn replace(&self, name: &str, text: &str) -> std::io::Result<()> {
         let temporary = self.dir.join(format!("{name}.new"));
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(&temporary)?.write_all(text.as_bytes())?;
+        let mut file = open_private(OpenOptions::new().write(true).truncate(true), &temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
         fs::rename(&temporary, self.dir.join(name))
     }
 
@@ -230,25 +266,15 @@ impl Store {
     /// 覚えた内容の file を読み、1 行ごとに、日時と出来事を `each` に渡す。file にあった行の数を返す。
     ///
     /// `now` から 1 年より前の行と、読めない行は渡さない。
-    /// file の全体を memory に持たずに、1 行ずつ読む。起動のときに使う memory を、増やさないためである。
     pub fn load(&self, now: u64, mut each: impl FnMut(u64, Event)) -> usize {
-        let Ok(file) = fs::File::open(self.dir.join(LEARNED_FILE)) else {
-            return 0;
-        };
         let oldest = now.saturating_sub(KEEP_SECONDS);
-        let mut lines = 0;
-        for line in BufReader::new(file).lines() {
-            lines += 1;
-            let Ok(line) = line else {
-                continue;
-            };
-            if let Some((time, event)) = parse_event(&line)
+        each_line(&self.dir.join(LEARNED_FILE), |line| {
+            if let Some((time, event)) = parse_event(line)
                 && time >= oldest
             {
                 each(time, event);
             }
-        }
-        lines
+        })
     }
 
     /// 覚えた内容の file を、`events` で書き直す。
@@ -272,22 +298,13 @@ impl Store {
 
     /// 予測の候補の file を読み、1 行ごとに `each` に渡す。file にあった行の数を返す。
     ///
-    /// 読めない行は渡さない。file の全体を memory に持たずに、1 行ずつ読む。
+    /// 読めない行は渡さない。
     pub fn load_predictions(&self, mut each: impl FnMut(PredictionLine)) -> usize {
-        let Ok(file) = fs::File::open(self.dir.join(PREDICTIONS_FILE)) else {
-            return 0;
-        };
-        let mut lines = 0;
-        for line in BufReader::new(file).lines() {
-            lines += 1;
-            let Ok(line) = line else {
-                continue;
-            };
-            if let Some(parsed) = parse_prediction(&line) {
+        each_line(&self.dir.join(PREDICTIONS_FILE), |line| {
+            if let Some(parsed) = parse_prediction(line) {
                 each(parsed);
             }
-        }
-        lines
+        })
     }
 
     /// 予測の候補の file を、`lines` で書き直す。
@@ -305,8 +322,9 @@ impl Store {
 
     /// 確定の記録の file を、日の古い順に読み、1 行ごとに `each` に渡す。file にあった行の数を返す。
     ///
-    /// `since` は `YYYY-MM-DD` の形の日で、渡すと、その日より前の日の file を読まない。読めない行は渡さない。
-    pub fn load_records(&self, since: Option<&str>, mut each: impl FnMut(Record)) -> usize {
+    /// `since` を渡すと、その日（協定世界時）より前の日の file を読まない。読めない行は渡さない。
+    pub fn load_records(&self, since: Option<Date>, mut each: impl FnMut(Record)) -> usize {
+        let since = since.map(Date::hyphenated);
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return 0;
         };
@@ -314,22 +332,22 @@ impl Store {
         let mut names: Vec<String> = entries
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| is_record_name(name) && since.is_none_or(|since| name.as_str() >= since))
+            .filter(|name| {
+                let kept = since.as_ref().is_none_or(|since| name >= since);
+                is_record_name(name) && kept
+            })
             .collect();
         names.sort();
-        let mut lines = 0;
-        for name in names {
-            let Ok(file) = fs::File::open(self.dir.join(name)) else {
-                continue;
-            };
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                lines += 1;
-                if let Some(record) = parse_record(&line) {
-                    each(record);
-                }
-            }
-        }
-        lines
+        names
+            .iter()
+            .map(|name| {
+                each_line(&self.dir.join(name), |line| {
+                    if let Some(record) = parse_record(line) {
+                        each(record);
+                    }
+                })
+            })
+            .sum()
     }
 
     /// `now` から 1 年より前の日の、確定の記録の file を消す。
@@ -432,6 +450,8 @@ fn parse_prediction(line: &str) -> Option<PredictionLine<'_>> {
 }
 
 /// 出来事を、覚えた内容の file の 1 行にする。
+///
+/// 確率の差は、丸めずに書く。丸めると、ユーザーが表記を戻した場面で、読み直した後に、また替わることがある。
 fn event_line(time: u64, event: &Event) -> String {
     let flag = |value: bool| if value { "1" } else { "0" };
     match event {
@@ -441,11 +461,16 @@ fn event_line(time: u64, event: &Event) -> String {
             gap,
             chosen,
         } => format!(
-            "{time}\tR\t{}\t{}\t{gap:.3}\t{}",
+            "{time}\tR\t{}\t{}\t{gap}\t{}",
             field(reading),
             field(surface),
             flag(*chosen)
         ),
+        Event::Skipped {
+            reading,
+            surface,
+            gap,
+        } => format!("{time}\tS\t{}\t{}\t{gap}", field(reading), field(surface)),
         Event::Pair { from, to, chosen } => {
             format!(
                 "{time}\tP\t{}\t{}\t{}",
@@ -487,6 +512,13 @@ fn parse_event(line: &str) -> Option<(u64, Event)> {
                 surface: (*surface).to_owned(),
                 gap,
                 chosen: flag(chosen)?,
+            }
+        }
+        ["S", reading, surface, gap] if !reading.is_empty() && !surface.is_empty() => {
+            Event::Skipped {
+                reading: (*reading).to_owned(),
+                surface: (*surface).to_owned(),
+                gap: gap.parse().ok().filter(|gap: &f64| gap.is_finite())?,
             }
         }
         ["P", from, to, chosen] if !from.is_empty() && !to.is_empty() => Event::Pair {
@@ -575,14 +607,14 @@ mod tests {
     }
 
     #[test]
-    fn civil_known_days_are_the_calendar_dates() {
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(civil(59), (1970, 3, 1));
-        assert_eq!(civil(11_016), (2000, 2, 29));
-        assert_eq!(civil(11_017), (2000, 3, 1));
+    fn record_name_is_the_day_in_utc() {
+        assert_eq!(record_name(0), "1970-01-01.tsv");
+        assert_eq!(record_name(11_016 * DAY_SECONDS), "2000-02-29.tsv");
         // 2026-12-30 は、1970-01-01 から 20,817 日後である。
-        assert_eq!(civil(20_817), (2026, 12, 30));
-        assert_eq!(record_name(20_817 * DAY_SECONDS + 5), "2026-12-30.tsv");
+        assert_eq!(record_name(20_817 * DAY_SECONDS), "2026-12-30.tsv");
+        assert_eq!(record_name(20_818 * DAY_SECONDS - 1), "2026-12-30.tsv");
+        assert_eq!(record_name(20_818 * DAY_SECONDS), "2026-12-31.tsv");
+        assert!(is_record_name(&record_name(u64::from(u32::MAX))));
     }
 
     #[test]
@@ -620,6 +652,8 @@ mod tests {
             "5\tP\t\t良い\t1",
             "5\tR\tきのう\t機能\tNaN\t1",
             "5\tR\tきのう\t機能\t1.0",
+            "5\tS\tきのう\t機能\tinf",
+            "5\tS\tきのう\t\t1.0",
             "5\tZ\tきのう",
             "5",
         ] {
@@ -627,7 +661,7 @@ mod tests {
         }
         assert_eq!(
             loaded(&store, NOW),
-            (vec![(NOW - KEEP_SECONDS, pair(false))], 10)
+            (vec![(NOW - KEEP_SECONDS, pair(false))], 12)
         );
     }
 
@@ -820,7 +854,7 @@ mod tests {
     }
 
     /// 確定の記録を、すべて読む。
-    fn records(store: &Store, since: Option<&str>) -> (Vec<Record>, usize) {
+    fn records(store: &Store, since: Option<Date>) -> (Vec<Record>, usize) {
         let mut records = Vec::new();
         let lines = store.load_records(since, |record| records.push(record));
         (records, lines)
@@ -918,7 +952,7 @@ mod tests {
         store.append_erased(day, 2).unwrap();
         store.append_erased(day + DAY_SECONDS, 3).unwrap();
         let counts = |since: Option<&str>| -> Vec<usize> {
-            records(&store, since)
+            records(&store, since.map(|day| Date::parse(day).unwrap()))
                 .0
                 .iter()
                 .map(|record| match record {
@@ -972,6 +1006,84 @@ mod tests {
             dir: dir.0.join("missing"),
         };
         assert_eq!(records(&missing, None), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn line_that_is_not_utf8_is_skipped_and_the_rest_is_read() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let day = 20_817 * DAY_SECONDS;
+        let broken = |name: &str| {
+            let path = dir.0.join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.extend(b"\xff\xfe\n");
+            fs::write(&path, bytes).unwrap();
+        };
+        store.append_erased(day, 1).unwrap();
+        broken(&record_name(day));
+        store.append_erased(day, 2).unwrap();
+        let (found, lines) = records(&store, None);
+        assert_eq!((found.len(), lines), (2, 3));
+
+        store.append_event(NOW, &pair(true)).unwrap();
+        broken(LEARNED_FILE);
+        store.append_event(NOW, &pair(false)).unwrap();
+        let (found, lines) = loaded(&store, NOW);
+        assert_eq!((found.len(), lines), (2, 3));
+
+        let line = prediction(NOW, 1, "きのう", "機能");
+        store.append_predictions(&[line]).unwrap();
+        broken(PREDICTIONS_FILE);
+        store.append_predictions(&[line]).unwrap();
+        let (found, lines) = loaded_predictions(&store);
+        assert_eq!((found.len(), lines), (2, 3));
+    }
+
+    #[test]
+    fn line_appended_after_a_line_cut_in_the_middle_is_read() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        for index in 0..2 {
+            store
+                .append_predictions(&[prediction(NOW + index, 1, "きのう", "機能")])
+                .unwrap();
+        }
+        // 書いている途中で電源が切れると、file が改行で終わらないことがある。最後の文字の途中で切る。
+        let path = dir.0.join(PREDICTIONS_FILE);
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
+        store
+            .append_predictions(&[prediction(NOW + 9, 1, "きかく", "企画")])
+            .unwrap();
+        let (found, _) = loaded_predictions(&store);
+        assert_eq!(
+            found.last(),
+            Some(&(NOW + 9, 1, "きかく".to_owned(), "企画".to_owned()))
+        );
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn append_after_the_dir_was_removed_makes_the_dir_again() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        store.append_event(NOW, &pair(true)).unwrap();
+        fs::remove_dir_all(&dir.0).unwrap();
+        store.append_event(NOW, &pair(false)).unwrap();
+        assert_eq!(loaded(&store, NOW), (vec![(NOW, pair(false))], 1));
+    }
+
+    #[test]
+    fn file_that_cannot_be_read_ends_the_loading() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        // dir は、開けるが、読むと毎回 error になる。
+        for name in [LEARNED_FILE, PREDICTIONS_FILE, "2026-12-30.tsv"] {
+            fs::create_dir(dir.0.join(name)).unwrap();
+        }
+        assert_eq!(loaded(&store, NOW), (Vec::new(), 0));
+        assert_eq!(loaded_predictions(&store), (Vec::new(), 0));
+        assert_eq!(records(&store, None), (Vec::new(), 0));
     }
 
     #[test]
@@ -1046,6 +1158,13 @@ mod tests {
                     chosen
                 }
             ),
+            (any_text(), any_text(), -50.0f64..50.0).prop_map(|(reading, surface, gap)| {
+                Event::Skipped {
+                    reading,
+                    surface,
+                    gap,
+                }
+            }),
             (any_text(), any_text(), any::<bool>()).prop_map(|(from, to, chosen)| Event::Pair {
                 from,
                 to,
@@ -1063,20 +1182,12 @@ mod tests {
 
     proptest! {
         #[test]
-        fn civil_days_are_in_order_and_within_the_calendar(days in 0u64..200_000) {
-            let (year, month, day) = civil(days);
-            prop_assert!((1..=12).contains(&month));
-            prop_assert!((1..=31).contains(&day));
-            prop_assert!(civil(days + 1) > (year, month, day));
-        }
-
-        #[test]
         fn event_line_is_one_line_that_parses_back(time in 0u64..4_000_000_000, event in any_event()) {
             let line = event_line(time, &event);
             prop_assert!(!line.contains('\n'));
             let (parsed_time, parsed) = parse_event(&line).unwrap();
             prop_assert_eq!(parsed_time, time);
-            // tab と改行は空白になり、確率の差は小数の 3 桁になる。
+            // tab と改行は空白になる。確率の差は、同じ値に戻る。
             let plain = |text: &str| field(text);
             match (&event, &parsed) {
                 (
@@ -1085,8 +1196,14 @@ mod tests {
                 ) => {
                     prop_assert_eq!(&plain(reading), r);
                     prop_assert_eq!(&plain(surface), s);
-                    prop_assert!((gap - g).abs() < 0.001);
+                    prop_assert_eq!(gap, g);
                     prop_assert_eq!(chosen, c);
+                }
+                (
+                    Event::Skipped { reading, surface, gap },
+                    Event::Skipped { reading: r, surface: s, gap: g },
+                ) => {
+                    prop_assert_eq!((&plain(reading), &plain(surface), gap), (r, s, g));
                 }
                 (Event::Pair { from, to, chosen }, Event::Pair { from: f, to: t, chosen: c }) => {
                     prop_assert_eq!(&plain(from), f);

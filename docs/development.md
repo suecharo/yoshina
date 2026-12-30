@@ -36,7 +36,7 @@ model の file が無いと、`cargo test` は失敗する。Mac に入れた yo
 macos/install.sh
 ```
 
-`macos/install.sh` は、変換の本体と macOS の IME の app を build し、bundle を ad-hoc 署名して、`~/Library/Input Methods/yoshina.app` に置く。その後に、動いている yoshina を止める。macOS は、次に yoshina が使われたときに、置き換えた yoshina を起動する。続けて、置いた bundle を、入力ソースとして macOS に登録する。最後に、yoshina が入っていない、app ごとの入力ソースの cache を消す。
+`macos/install.sh` は、変換の本体と macOS の IME の app を build し、bundle を ad-hoc 署名して、`~/Library/Input Methods/yoshina.app` と入れ替える。その後に、動いている yoshina を止める。macOS は、入力ソースを yoshina に切り替えたときか、入力先の focus を外して戻したときに、置き換えた yoshina を起動する。続けて、置いた bundle を、入力ソースとして macOS に登録する。最後に、yoshina が入っていない、app ごとの入力ソースの cache を消す。
 
 最初の 1 回だけ、入力ソースに yoshina を足す。
 
@@ -59,7 +59,7 @@ bundle を作るだけのときは、`macos/build.sh` を実行する。bundle �
 調査用の記録を書く yoshina を入れると、次の 3 つを file に記録できる。
 
 - macOS が、入力先の object を作る時、消す時、有効にする時、無効にする時と、前面の app が変わった時。入力ソースを切り替えたときの動きを調べるときに使う
-- 入力先の app が、cursor の左の文字を返すか。入力を始める key のたびに、yoshina が直前の文に使うために読んだ、cursor の位置と左の 40 文字から、1 行を記録する。記録するのは、app の bundle ID、返った位置と文字の数、直前の文に使ったか、改行と画面に見えない文字の種類と数、yoshina が確定した文字と一致した文字の数と位置、呼び出しの時間である。記録を書く yoshina は、入力先が有効になった時にも、同じ値を読んで記録する。key を打たずに、入力先が返す値を測るためである
+- 入力先の app が、cursor の左の文字を返すか。入力を始める key のたびに、yoshina が直前の文に使うために読んだ値から、1 行を記録する。記録するのは、app の bundle ID、返った位置と文字の数、直前の文に使ったか、改行と画面に見えない文字の種類と数、yoshina が確定した文字と一致した文字の数と位置、呼び出しの時間である。記録を書く yoshina は、入力先が有効になった時にも、同じ値を読んで記録する。key を打たずに、入力先が返す値を測るためである
 - key ごとの、入力先の動き。入力先の app が返す、選択の範囲と入力中の文字の範囲と、yoshina が入力先に渡した、確定する文字の数、表示する文字の数、cursor の位置、選ばれている文節の範囲と、候補の一覧の window が画面の共有から外れているかを記録する。どの key かは記録しない
 
 ```bash
@@ -68,9 +68,7 @@ YOSHINA_TRACE=1 macos/install.sh
 
 `YOSHINA_TRACE=1` を付けて入れた yoshina は、`~/Library/Logs/yoshina-trace.log` に記録を書く。調べ終わったら、`macos/install.sh` で入れ直して、記録の file を消す。
 
-- 記録に、打った key、読み、表記、入力先が返した文字は書かない
-- Word、Excel、PowerPoint には、cursor の位置を聞かない。聞くと app が止まる恐れがある
-- 入力先への呼び出しは、返事が来るまで yoshina を止める。1 回の呼び出しが 0.5 秒を超えた app には、yoshina を起動し直すまで聞かない
+記録に、打った key、読み、表記、入力先が返した文字は書かない。cursor の位置を聞かない app は、普段の yoshina と同じである（[architecture.md](architecture.md) の「役割の分け方」）。
 
 ## ローマ字の表を確かめる
 
@@ -91,7 +89,7 @@ target/make_icon macos/Resources/icon.tiff
 
 ## カタカナの語と英語のつづりの表を作り直す
 
-`crates/yoshina-core/data/english/` の `unidic.tsv` と `jmdict.tsv` は、`make.py` が作る。`make.py` は、UniDic を Python の package の `unidic-lite` から読み、JMdict を `scriptin/jmdict-simplified` の release にある `jmdict-eng-<版>.json` から読む。表の使い方は [conversion.md](conversion.md) の「英語の候補」にある。
+`crates/yoshina-core/data/english/` の `unidic.tsv` と `jmdict.tsv` は、`make.py` が作る。`make.py` は、UniDic を Python の package の `unidic-lite` から読み、JMdict を `scriptin/jmdict-simplified` の release にある `jmdict-eng-<版>.json` から読む。表の使い方は [candidates.md](candidates.md) の「英語の候補」にある。
 
 ```bash
 uv run --no-project --with unidic-lite==1.0.8 python crates/yoshina-core/data/english/make.py <jmdict-eng の JSON>
@@ -102,7 +100,7 @@ cargo test -p yoshina-core english
 
 ## 学習の data を消す
 
-yoshina が覚えた内容と、予測の候補に使う組をすべて消すときは、動いている yoshina を止めてから、`<学習の data を置く dir>` を消す。yoshina は、覚えた内容と組を memory にも持っているので、止めずに file だけを消すと、次の確定で、file を作り直す。`<学習の data を置く dir>` が既定の場所のときは、次のとおりである。
+yoshina が覚えた内容と、予測の候補に使う組をすべて消すときは、動いている yoshina を止めてから、`<学習の data を置く dir>` を消す。yoshina は、覚えた内容と組を memory にも持っているので、止めずに消すと、次の確定で file を作り直し、消す前に覚えた内容で変換を続ける。`<学習の data を置く dir>` が既定の場所のときは、次のとおりである。
 
 ```bash
 killall yoshina
@@ -161,7 +159,7 @@ target/release/yoshina eval ajimee <AJIMEE-Bench の dir>/JWTD_v2/v1/evaluation_
 target/release/yoshina eval ajimee --candidates 8 <AJIMEE-Bench の dir>/JWTD_v2/v1/evaluation_items.json
 ```
 
-`--candidates` を付けると、正解の表記が候補の一覧の何番目までにあるかと、候補の一覧を作る時間も表示する。
+`--candidates` を付けると、正解の表記が、画面に表示する候補の一覧の何番目までにあるかと、一覧を作る時間も表示する。日付の候補は並べない。
 
 ほかの data は、`yoshina eval pairs` に標準入力で渡す。1 行が 1 件で、直前の文、読み、正解の表記を tab で区切る。履歴から作る評価セットは、file に書かずに、pipe で渡す。
 
@@ -176,4 +174,6 @@ target/release/yoshina eval records --replay
 target/release/yoshina eval records --replay --outputs
 ```
 
-`--since` を付けると、その日（協定世界時）より後の記録だけを数える。`--replay` を付けると、今の変換で測り直す。`--outputs` を付けると、選び直した文節と、今の変換が確定した表記と違う確定の、読みと表記も表示する。表示には、ユーザーが打った語が入る。
+`--since` を付けると、その日（協定世界時）から後の記録だけを数える。その日も数える。日付は、月と日を 2 桁で書く。`--replay` を付けると、今の変換で測り直す。`--outputs` を付けると、選び直した文節と、今の変換が確定した表記と違う確定の、読みと表記も表示する。表示には、ユーザーが打った語が入る。
+
+ほかの command と option は、引数を付けずに `yoshina` を実行すると表示される。

@@ -29,10 +29,15 @@ enum LeftText {
     private static let slowSeconds = 0.5
     private static var slow: Set<String> = []
 
+    /// cursor の位置を聞いてよい app か。
+    static func asks(_ app: String) -> Bool {
+        !skipped.contains(app.lowercased()) && !slow.contains(app)
+    }
+
     /// 入力先の app に、cursor の位置と左の文字を聞く。
     static func read(_ client: any IMKTextInput) -> Reading {
         var reading = Reading(app: client.bundleIdentifier() ?? "")
-        if skipped.contains(reading.app.lowercased()) || slow.contains(reading.app) { return reading }
+        guard asks(reading.app) else { return reading }
         // `call` を実行して、かかった時間を覚える。遅かったときは、次から聞かない app として覚える。
         func timed<T>(_ call: () -> T) -> T {
             let started = DispatchTime.now().uptimeNanoseconds

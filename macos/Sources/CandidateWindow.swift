@@ -114,7 +114,7 @@ final class CandidateWindow {
     /// window の番号。調査用の記録で、macOS が持つ window の設定を読むときに使う。
     var windowNumber: Int { panel.windowNumber }
 
-    /// 候補の一覧を、入力先の文字の下に表示する。下に入らないときは、文字の上に表示する。
+    /// 候補の一覧を、入力先の文字の下に表示する。下に入らないときは、文字の上に表示する。画面の外には出さない。
     ///
     /// `anchor` は、入力先の文字の、画面の上での位置である。
     func show(candidates: [Candidate], selected: Int?, anchor: NSRect) {
@@ -127,6 +127,8 @@ final class CandidateWindow {
                 origin.y = anchor.maxY + gap
             }
             origin.x = max(visible.minX, min(origin.x, visible.maxX - size.width))
+            // 画面より高い一覧は、先頭の候補が見えるように、上端をそろえる。
+            origin.y = min(max(origin.y, visible.minY), visible.maxY - size.height)
         }
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         panel.orderFront(nil)

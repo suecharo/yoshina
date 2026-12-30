@@ -8,6 +8,7 @@ mod linalg;
 pub mod network;
 pub mod tokenizer;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use yoshina_core::kana::to_katakana;
@@ -27,7 +28,7 @@ const CONTEXT_START: char = '\u{ee02}';
 /// zenz の prompt が、区切りに使う文字の範囲。
 const CONTROL_CHARS: std::ops::RangeInclusive<char> = '\u{ee00}'..='\u{ee07}';
 /// 表記の token の数の上限を決めるときに、読みの文字数に足す数。
-const OUTPUT_MARGIN: usize = 8;
+pub const OUTPUT_MARGIN: usize = 8;
 /// 候補にする表記の、対数確率の下限を決める値。先頭の表記の対数確率から、この値を引いた値が下限である。
 ///
 /// 確率がとても低い表記には、読みに無い文字が付いた表記が混じる。
@@ -39,11 +40,16 @@ const MODEL_FILE: &str = "zenz-v3.5-xsmall/ggml-model-Q8_0.gguf";
 
 /// model を置く dir を返す。環境変数 `YOSHINA_MODEL_DIR` が無いときは、home の下の既定の dir を返す。
 pub fn model_dir() -> PathBuf {
-    match std::env::var_os("YOSHINA_MODEL_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".local/share/yoshina/models"),
+    let var = |name: &str| std::env::var_os(name).unwrap_or_default();
+    dir_or_default(var("YOSHINA_MODEL_DIR"), var("HOME"))
+}
+
+/// 環境変数の値 `dir` が空のときは、`home` の下の既定の dir を返す。
+fn dir_or_default(dir: OsString, home: OsString) -> PathBuf {
+    if dir.is_empty() {
+        return PathBuf::from(home).join(".local/share/yoshina/models");
     }
+    PathBuf::from(dir)
 }
 
 /// zenz-v3.5-xsmall の file の、既定の場所を返す。
@@ -268,40 +274,7 @@ impl Zenz {
 }
 
 impl Zenz {
-    /// prompt の続きが、`surfaces` のそれぞれの表記になる確率の、対数を返す。終わりの token の確率を含む。
-    ///
-    /// prompt と表記の token の合計が、model が一度に扱える長さを超えると、`ModelError::TooLong` を返す。
-    pub fn score(&self, prompt: &str, surfaces: &[&str]) -> Result<Vec<f64>, ModelError> {
-        let prompt = self.tokenizer.encode(prompt);
-        match self.score_room(&prompt, surfaces) {
-            Ok(room) => self.score_from(&self.start(&prompt), room, surfaces),
-            Err(decided) => decided,
-        }
-    }
-
-    /// prompt の後ろに作れる token の数を返す。model を計算せずに結果が決まるときは、その結果を `Err` で返す。
-    ///
-    /// prompt が空のときは、どの表記の対数確率も 0 である。表記が無いときは、空である。
-    /// prompt が、model が一度に扱える長さに達しているときは、`ModelError::TooLong` である。
-    #[allow(clippy::type_complexity)]
-    fn score_room(
-        &self,
-        prompt: &[u32],
-        surfaces: &[&str],
-    ) -> Result<usize, Result<Vec<f64>, ModelError>> {
-        if prompt.is_empty() {
-            return Err(Ok(vec![0.0; surfaces.len()]));
-        }
-        if surfaces.is_empty() {
-            return Err(Ok(Vec::new()));
-        }
-        match self.network.context_length().saturating_sub(prompt.len()) {
-            0 => Err(Err(ModelError::TooLong)),
-            room => Ok(room),
-        }
-    }
-
-    /// 計算した prompt の続きが、`surfaces` のそれぞれの表記になる確率の、対数を返す。
+    /// 計算した prompt の続きが、`surfaces` のそれぞれの表記になる確率の、対数を返す。終わりの token の確率を含む。
     ///
     /// prompt の状態は、表記ごとに複製する。`room` は、prompt の後ろに作れる token の数である。
     fn score_from(
@@ -519,13 +492,14 @@ impl Model for Zenz {
     ) -> Result<Vec<f64>, ModelError> {
         let reading = remove_control_chars(reading);
         let prompt = self.tokenizer.encode(&build_prompt(context, &reading));
-        match self.score_room(&prompt, surfaces) {
-            Ok(room) => {
-                let started = self.resume(&prompt);
-                self.score_from(&started, room, surfaces)
-            }
-            Err(decided) => decided,
+        if surfaces.is_empty() {
+            return Ok(Vec::new());
         }
+        let Some(room) = self.room(&prompt)? else {
+            return Ok(vec![0.0; surfaces.len()]);
+        };
+        let started = self.resume(&prompt);
+        self.score_from(&started, room, surfaces)
     }
 }
 
@@ -583,7 +557,7 @@ mod tests {
         }
     }
 
-    /// 実際の model と、prompt の token を作る関数。
+    /// 実際の model。
     fn loaded() -> Zenz {
         let path = default_model_path();
         Zenz::load(&path).unwrap_or_else(|error| panic!("{} を読めない: {error}", path.display()))
@@ -697,13 +671,13 @@ mod tests {
     }
 
     #[test]
-    fn model_dir_uses_the_environment_variable_or_the_default() {
-        // 環境変数を書き換えると、ほかの test に影響する。ここでは、今の環境での結果だけを確かめる。
-        let dir = model_dir();
-        match std::env::var_os("YOSHINA_MODEL_DIR") {
-            Some(value) if !value.is_empty() => assert_eq!(dir, PathBuf::from(value)),
-            _ => assert!(dir.ends_with(".local/share/yoshina/models")),
-        }
-        assert!(default_model_path().starts_with(&dir));
+    fn model_dir_is_the_default_when_the_environment_variable_is_empty() {
+        let dir = |value: &str| dir_or_default(value.into(), "/home/someone".into());
+        assert_eq!(dir("/models"), PathBuf::from("/models"));
+        assert_eq!(
+            dir(""),
+            PathBuf::from("/home/someone/.local/share/yoshina/models")
+        );
+        assert!(default_model_path().starts_with(model_dir()));
     }
 }

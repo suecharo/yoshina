@@ -14,7 +14,7 @@ use yoshina_core::session::{Context, Response, Session};
 use yoshina_core::store::learning_dir;
 use yoshina_zenz::Zenz;
 
-pub use keymap::key_event;
+use keymap::key_event;
 
 /// 読み込んだ model。
 pub struct YoshinaModel {
@@ -195,6 +195,18 @@ fn load_model(path: &Path) -> Result<YoshinaModel, String> {
     }
 }
 
+/// C の文字列を読む。NULL と、UTF-8 でない文字列は、`None` を返す。
+///
+/// # Safety
+///
+/// `pointer` は、NULL か、NUL で終わる文字列である。文字列は、返した値を使い終わるまで変わらない。
+unsafe fn read_text<'a>(pointer: *const c_char) -> Option<&'a str> {
+    if pointer.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(pointer) }.to_str().ok()
+}
+
 /// `message` を、NUL で終わる文字列として `buffer` に書く。`size` に収まらない分は、文字の境目で切る。
 ///
 /// # Safety
@@ -304,14 +316,8 @@ pub unsafe extern "C" fn yoshina_context_set_left_text(
         return false;
     };
     // UTF-8 でない文字は、返さなかったときと同じに扱う。
-    let text = |pointer: *const c_char| {
-        if pointer.is_null() {
-            None
-        } else {
-            unsafe { CStr::from_ptr(pointer) }.to_str().ok()
-        }
-    };
-    context.context.read(text(app).unwrap_or(""), text(left))
+    let (app, left) = unsafe { (read_text(app), read_text(left)) };
+    context.context.read(app.unwrap_or(""), left)
 }
 
 /// 入力の状態を作る。`yoshina_session_free` で消す。
@@ -351,11 +357,7 @@ pub unsafe extern "C" fn yoshina_session_starts_input(
     let Some(session) = (unsafe { session.as_ref() }) else {
         return false;
     };
-    let text = if text.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
-    };
+    let text = unsafe { read_text(text) }.unwrap_or("");
     session
         .session
         .starts_input(key_event(key_code, text, modifiers))
@@ -386,11 +388,7 @@ pub unsafe extern "C" fn yoshina_session_handle_key(
     let Some(session) = (unsafe { session.as_mut() }) else {
         return empty_response();
     };
-    let text = if text.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
-    };
+    let text = unsafe { read_text(text) }.unwrap_or("");
     let event = key_event(key_code, text, modifiers);
     session
         .session
@@ -433,6 +431,29 @@ pub unsafe extern "C" fn yoshina_session_commit(
     session.respond(response)
 }
 
+/// 表示されている文字を確定する。次の入力先が有効になった後に、前の入力先の確定が遅れて来たときに呼ぶ。
+///
+/// 確定した文字を、直前の文に足さない。学習には渡す。
+///
+/// # Safety
+///
+/// `session` は、NULL か、`yoshina_session_new` が返して、まだ消していない値である。
+/// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_session_commit_late(
+    session: *mut YoshinaSession,
+    context: *mut YoshinaContext,
+) -> YoshinaResponse {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return empty_response();
+    };
+    let mut no_context = YoshinaContext::empty();
+    let context = unsafe { context.as_mut() }.unwrap_or(&mut no_context);
+    context.learning.set_now(now());
+    let response = session.session.commit_late(&mut context.learning);
+    session.respond(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,8 +474,7 @@ mod tests {
     const FLAG_SHIFT: u32 = 1 << 17;
     const FLAG_COMMAND: u32 = 1 << 20;
 
-    /// C の関数を呼ぶ test 用の包み。
-    /// 入力の状態と、直前の文の組。
+    /// C の関数を呼ぶ test 用の、入力の状態と、直前の文の組。
     struct Handle {
         session: std::cell::Cell<*mut YoshinaSession>,
         context: *mut YoshinaContext,
@@ -846,6 +866,10 @@ mod tests {
             seen(unsafe { yoshina_session_commit(null, no_context) }),
             passed()
         );
+        assert_eq!(
+            seen(unsafe { yoshina_session_commit_late(null, no_context) }),
+            passed()
+        );
         unsafe { yoshina_context_clear(no_context) };
         unsafe { yoshina_context_free(no_context) };
         unsafe { yoshina_session_free(null) };
@@ -990,6 +1014,7 @@ mod tests {
             "yoshina_context_clear",
             "yoshina_session_handle_key",
             "yoshina_session_commit",
+            "yoshina_session_commit_late",
             "yoshina_session_starts_input",
             "yoshina_context_set_left_text",
         ] {

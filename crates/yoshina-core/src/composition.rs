@@ -14,6 +14,22 @@ enum Cell {
     Halfwidth(char),
 }
 
+impl Cell {
+    fn char(self) -> char {
+        match self {
+            Cell::Fixed(c) | Cell::Pending(c) | Cell::Halfwidth(c) => c,
+        }
+    }
+}
+
+/// `cells` の末尾に並ぶ、ひらがなになる前の英字の、先頭の位置。無いときは、`cells` の長さである。
+fn pending_start(cells: &[Cell]) -> usize {
+    cells
+        .iter()
+        .rposition(|cell| !matches!(cell, Cell::Pending(_)))
+        .map_or(0, |position| position + 1)
+}
+
 /// 次に打つ文字の入れ方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Mode {
@@ -47,10 +63,6 @@ pub struct Composition {
 }
 
 impl Composition {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
     }
@@ -84,21 +96,12 @@ impl Composition {
         if self.cursor != self.cells.len() {
             return None;
         }
-        let start = self
-            .cells
-            .iter()
-            .rposition(|cell| !matches!(cell, Cell::Pending(_)))
-            .map_or(0, |position| position + 1);
+        let start = pending_start(&self.cells);
         let head = Composition {
             cells: self.cells[..start].to_vec(),
             ..Self::default()
         };
-        let letters = self.cells[start..]
-            .iter()
-            .map(|cell| match *cell {
-                Cell::Fixed(c) | Cell::Pending(c) | Cell::Halfwidth(c) => c,
-            })
-            .collect();
+        let letters = self.cells[start..].iter().map(|cell| cell.char()).collect();
         Some((head.reading(), letters))
     }
 
@@ -166,15 +169,10 @@ impl Composition {
 
     /// cursor のすぐ左に並ぶ、ひらがなになる前の英字に `input` を続けて、決まった文字に置き換える。
     fn insert_romaji(&mut self, input: char) {
-        let start = self.cells[..self.cursor]
-            .iter()
-            .rposition(|cell| !matches!(cell, Cell::Pending(_)))
-            .map_or(0, |position| position + 1);
+        let start = pending_start(&self.cells[..self.cursor]);
         let pending: String = self.cells[start..self.cursor]
             .iter()
-            .map(|cell| match *cell {
-                Cell::Fixed(c) | Cell::Pending(c) | Cell::Halfwidth(c) => c,
-            })
+            .map(|cell| cell.char())
             .collect();
         let (fixed, rest) = romaji::push(&pending, input);
         let replacement: Vec<Cell> = fixed
@@ -242,7 +240,7 @@ mod tests {
     }
 
     fn typed(keys: &str) -> Composition {
-        let mut composition = Composition::new();
+        let mut composition = Composition::default();
         type_keys(&mut composition, keys);
         composition
     }
@@ -673,7 +671,7 @@ mod tests {
         fn any_operations_keep_the_cursor_inside_the_reading(
             operations in proptest::collection::vec(operation("[!-~]"), 0..60)
         ) {
-            let mut composition = Composition::new();
+            let mut composition = Composition::default();
             for operation in &operations {
                 let before = composition.clone();
                 apply(&mut composition, operation);
@@ -716,7 +714,7 @@ mod tests {
         fn committed_has_as_many_characters_as_the_shown_text(
             operations in proptest::collection::vec(operation("[!-~]"), 0..60)
         ) {
-            let mut composition = Composition::new();
+            let mut composition = Composition::default();
             for operation in &operations {
                 apply(&mut composition, operation);
             }
@@ -730,7 +728,7 @@ mod tests {
         fn without_uppercase_letters_nothing_shown_is_halfwidth(
             operations in proptest::collection::vec(operation("[!-@\\[-~]"), 0..60)
         ) {
-            let mut composition = Composition::new();
+            let mut composition = Composition::default();
             for operation in &operations {
                 apply(&mut composition, operation);
                 prop_assert!(!composition.text().chars().any(|c| c.is_ascii_graphic()));
@@ -742,7 +740,7 @@ mod tests {
         fn without_uppercase_letters_reading_has_halfwidth_digits_letters_and_marks_beside_digits(
             operations in proptest::collection::vec(operation("[!-@\\[-~]"), 0..60)
         ) {
-            let mut composition = Composition::new();
+            let mut composition = Composition::default();
             for operation in &operations {
                 apply(&mut composition, operation);
             }
@@ -764,7 +762,7 @@ mod tests {
 
         #[test]
         fn typing_digits_and_marks_at_the_end_keeps_the_shown_text(keys in "[0-9.,:/%+=*()-]{0,30}") {
-            let mut composition = Composition::new();
+            let mut composition = Composition::default();
             let mut before = String::new();
             for c in keys.chars() {
                 composition.insert(c);

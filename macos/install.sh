@@ -9,10 +9,14 @@ DEST="$HOME/Library/Input Methods/yoshina.app"
 
 "$ROOT/macos/build.sh"
 
-# 古い bundle を消してから置く。上書きすると、古い file が残る。
-rm -rf "$DEST"
+# 別の dir に写し終えてから、古い bundle と入れ替える。写す途中で失敗しても、入っている yoshina が残る。
+# 上書きにすると、古い file が残る。
+STAGE="$(mktemp -d "$HOME/Library/Caches/yoshina-install.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+cp -R "$APP" "$STAGE/yoshina.app"
 mkdir -p "$(dirname "$DEST")"
-cp -R "$APP" "$DEST"
+rm -rf "$DEST"
+mv "$STAGE/yoshina.app" "$DEST"
 
 # 動いている yoshina を止める。macOS は、次に yoshina が使われたときに、置き換えた yoshina を起動する。
 pkill -f "Library/Input Methods/yoshina.app/Contents/MacOS/yoshina" || true

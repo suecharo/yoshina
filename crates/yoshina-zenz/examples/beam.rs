@@ -10,12 +10,12 @@
 use std::io::{BufRead, Write};
 use std::time::Instant;
 
-use yoshina_zenz::{Generated, Zenz, build_prompt, default_model_path};
+use yoshina_zenz::{Generated, OUTPUT_MARGIN, Zenz, build_prompt, default_model_path};
 
 /// `Zenz::candidates` と同じ長さの上限で、beam search を行う。読みが長すぎるときは、空の list を返す。
 fn generate(zenz: &Zenz, context: &str, reading: &str, beam: usize) -> (Vec<Generated>, f64) {
     let prompt = build_prompt(context, reading);
-    let limit = reading.chars().count() + 8;
+    let limit = reading.chars().count() + OUTPUT_MARGIN;
     let started = Instant::now();
     let generated = zenz.generate_beam(&prompt, limit, beam).unwrap_or_default();
     (generated, started.elapsed().as_secs_f64() * 1000.0)

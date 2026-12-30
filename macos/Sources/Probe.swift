@@ -53,9 +53,10 @@ enum Probe {
         }
     #endif
 
-    /// 入力先が返す、選択の範囲と、入力中の文字の範囲。記録に書く形で返す。
+    /// 入力先が返す、選択の範囲と、入力中の文字の範囲。記録に書く形で返す。cursor の位置を聞かない app には聞かない。
     static func ranges(_ client: any IMKTextInput) -> String {
         #if YOSHINA_TRACE
+            guard LeftText.asks(client.bundleIdentifier() ?? "") else { return "skipped" }
             return "selected=\(text(client.selectedRange())) marked=\(text(client.markedRange()))"
         #else
             return ""

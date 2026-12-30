@@ -2,6 +2,9 @@
 
 use std::ops::Range;
 
+use crate::kana::{is_hiragana, is_kanji, is_katakana};
+use crate::number::{is_number_char, kana_value, reads_as, written_value};
+
 /// 文節。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
@@ -181,21 +184,13 @@ fn kinds(surface: &[char]) -> Vec<Kind> {
     let mut kinds: Vec<Kind> = Vec::with_capacity(surface.len());
     for &c in surface {
         let kind = match c {
-            'ぁ'..='ゖ' | 'ゝ' | 'ゞ' => Kind::Hiragana,
-            // 「1ヶ月」の「ヶ」は、読みが「か」である。漢字と同じに扱う。
-            'ヶ' | 'ヵ' => Kind::Kanji,
-            'ァ'..='ヺ' | 'ヽ' | 'ヾ' | 'ｦ'..='ﾟ' => Kind::Katakana,
+            _ if is_hiragana(c) => Kind::Hiragana,
+            _ if is_katakana(c) => Kind::Katakana,
+            _ if is_kanji(c) => Kind::Kanji,
             'ー' => match kinds.last() {
                 Some(Kind::Hiragana) => Kind::Hiragana,
                 _ => Kind::Katakana,
             },
-            '々'
-            | '〆'
-            | '〇'
-            | '\u{3400}'..='\u{4dbf}'
-            | '\u{4e00}'..='\u{9fff}'
-            | '\u{f900}'..='\u{faff}'
-            | '\u{20000}'..='\u{3ffff}' => Kind::Kanji,
             // 全角の英数字と、ほかの言語の文字（「Ζ」など）も、英数字と同じに扱う。
             _ if c.is_alphanumeric() => Kind::Alnum,
             _ => Kind::Mark,
@@ -225,14 +220,10 @@ fn boundaries(surface: &[char], kinds: &[Kind]) -> Vec<bool> {
         };
     }
     for at in 1..count {
-        // 「お願い」「ご確認」の「お」「ご」を、右の漢字に付ける。
+        // 「お願い」「ご確認」の「お」「ご」を、右の漢字に付ける。左の記号とは、つないだままにする。
         if cut[at] && matches!(surface[at - 1], 'お' | 'ご') && kinds[at] == Kind::Kanji {
-            if at == 1 || cut[at - 1] {
-                cut[at] = false;
-            } else if kinds[at - 2] == Kind::Hiragana {
-                cut[at] = false;
-                cut[at - 1] = true;
-            }
+            cut[at] = false;
+            cut[at - 1] = cut[at - 1] || (at > 1 && kinds[at - 2] != Kind::Mark);
         }
     }
     for at in 2..count {
@@ -362,6 +353,126 @@ fn align(reading: &[char], surface: &[char], kinds: &[Kind]) -> Option<Vec<usize
     Some(positions)
 }
 
+/// 読みを表記に当てた結果。
+struct Aligned {
+    reading: Vec<char>,
+    surface: Vec<char>,
+    /// `surface` の文字ごとの種類。
+    kinds: Vec<Kind>,
+    /// `surface` の文字の境目ごとの、読みの位置。`align` が返した値である。
+    positions: Vec<usize>,
+}
+
+impl Aligned {
+    /// 読みを表記に当てる。当てられないときは、`None` を返す。
+    fn new(reading: &str, surface: &str) -> Option<Self> {
+        let reading: Vec<char> = reading.chars().collect();
+        let surface: Vec<char> = surface.chars().collect();
+        let kinds = kinds(&surface);
+        let positions = align(&reading, &surface, &kinds)?;
+        Some(Aligned {
+            reading,
+            surface,
+            kinds,
+            positions,
+        })
+    }
+
+    /// 記号がある表記に、読みを当てる。記号が無いときと、当てられないときは、`None` を返す。
+    fn with_marks(reading: &str, surface: &str) -> Option<Self> {
+        let chars: Vec<char> = surface.chars().collect();
+        if !kinds(&chars).contains(&Kind::Mark) {
+            return None;
+        }
+        Self::new(reading, surface)
+    }
+
+    /// 表記の `range` の文字に当たる読み。
+    fn read(&self, range: &Range<usize>) -> &[char] {
+        &self.reading[self.positions[range.start]..self.positions[range.end]]
+    }
+
+    /// 表記の `index` の文字が、読みに打った文字か。読みの中の同じ文字に当たっている。
+    fn typed(&self, index: usize) -> bool {
+        match self.read(&(index..index + 1)) {
+            [c] => to_hiragana(*c) == to_hiragana(self.surface[index]),
+            _ => false,
+        }
+    }
+
+    /// 表記の中の、`belongs` が真の文字が続く範囲を、左から順に返す。
+    fn runs(&self, belongs: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for index in (0..self.surface.len()).filter(|&index| belongs(index)) {
+            match runs.last_mut() {
+                Some(run) if run.end == index => run.end += 1,
+                _ => runs.push(index..index + 1),
+            }
+        }
+        runs
+    }
+
+    /// 表記の中の、model が出した記号が続く範囲。読みに打った記号は入らない。
+    ///
+    /// 続く記号は、まとめて見る。かなから作った括弧の、片方だけを消さないためである。
+    fn made_mark_runs(&self) -> Vec<Range<usize>> {
+        self.runs(|index| self.kinds[index] == Kind::Mark && !self.typed(index))
+    }
+
+    /// 表記の `index` から始まる数の、読みの始まりになりうる位置。数の読みは、`end` の左で終わる。
+    ///
+    /// 左の文字がかなのときは、読みの中の同じかなの直後である。漢字のときは、続く漢字に 1 文字ずつ読みを当てた残りである。
+    fn number_starts(&self, index: usize, end: usize) -> impl Iterator<Item = usize> {
+        let left = index.checked_sub(1);
+        let kana = left
+            .filter(|&at| matches!(self.kinds[at], Kind::Hiragana | Kind::Katakana))
+            .map(|at| to_hiragana(self.surface[at]));
+        let word = (0..index)
+            .rev()
+            .take_while(|&at| self.kinds[at] == Kind::Kanji)
+            .last();
+        let first = match (left, word) {
+            (None, _) => 0,
+            (Some(_), Some(word)) => self.positions[word] + (index - word),
+            (Some(left), None) => self.positions[left],
+        };
+        // 左に語が無いときは、読みの先頭だけである。
+        let last = if left.is_none() { 1 } else { end };
+        (first..last.min(end)).filter(move |&at| match kana {
+            Some(kana) => at > 0 && to_hiragana(self.reading[at - 1]) == kana,
+            None => true,
+        })
+    }
+
+    /// 表記の `range` の語が、「はちまん」のような数の読みを、別の語にした表記でありうるか。
+    ///
+    /// かなの語（「さんまん」「ニマン」）、漢数字を含む語（「八幡」）、「満」（「に満」）である。
+    fn may_be_tenthousands(&self, range: Range<usize>) -> bool {
+        let word = &self.surface[range];
+        word.iter().any(|&c| is_number_char(c))
+            || word
+                .iter()
+                .all(|&c| is_hiragana(c) || is_katakana(c) || c == '満')
+    }
+
+    /// 表記の中の `runs` の範囲を、`replace` が返す文字の並びに替えた表記。
+    fn replacing<'a>(
+        &'a self,
+        runs: &[Range<usize>],
+        mut replace: impl FnMut(&Range<usize>) -> &'a [char],
+    ) -> String {
+        let mut text = String::new();
+        let mut start = 0;
+        for run in runs {
+            text.extend(&self.surface[start..run.start]);
+            text.extend(replace(run));
+            start = run.end;
+        }
+        text.extend(&self.surface[start..]);
+        text
+    }
+}
+
 /// 表記を文節に分けて、文節ごとの読みを返す。
 ///
 /// 文節の読みをつなぐと `reading` になり、文節の表記をつなぐと `surface` になる。
@@ -373,27 +484,22 @@ pub fn segments(reading: &str, surface: &str) -> Vec<Segment> {
             surface: surface.to_owned(),
         }]
     };
-    let reading_chars: Vec<char> = reading.chars().collect();
-    let surface_chars: Vec<char> = surface.chars().collect();
-    if reading_chars.is_empty() || surface_chars.is_empty() {
+    if reading.is_empty() || surface.is_empty() {
         return whole();
     }
-    let kinds = kinds(&surface_chars);
-    let Some(positions) = align(&reading_chars, &surface_chars, &kinds) else {
+    let Some(aligned) = Aligned::new(reading, surface) else {
         return whole();
     };
-    let cut = boundaries(&surface_chars, &kinds);
-    let count = surface_chars.len();
+    let cut = boundaries(&aligned.surface, &aligned.kinds);
+    let count = aligned.surface.len();
     let mut segments: Vec<Segment> = Vec::new();
     let mut start = 0;
     for end in 1..=count {
         if end < count && !cut[end] {
             continue;
         }
-        let part: String = reading_chars[positions[start]..positions[end]]
-            .iter()
-            .collect();
-        let text: String = surface_chars[start..end].iter().collect();
+        let part: String = aligned.read(&(start..end)).iter().collect();
+        let text: String = aligned.surface[start..end].iter().collect();
         match segments.last_mut() {
             // 読みが空の文節は、左の文節につなぐ。
             Some(last) if part.is_empty() => last.surface.push_str(&text),
@@ -415,43 +521,18 @@ pub fn segments(reading: &str, surface: &str) -> Vec<Segment> {
 /// 読みのどの文字にも当たらない記号を、表記から消す。
 ///
 /// model は、読みに無い記号を表記に足すことがある。読みに打った記号と、model がかなから作った記号は残す。
-/// model が出した記号が続く所は、まとめて見る。かなから作った括弧の、片方だけを消さないためである。
-pub fn drop_added_marks(reading: &str, surface: &str) -> String {
-    let reading_chars: Vec<char> = reading.chars().collect();
-    let surface_chars: Vec<char> = surface.chars().collect();
-    let kinds = kinds(&surface_chars);
-    if !kinds.contains(&Kind::Mark) {
-        return surface.to_owned();
-    }
-    let Some(positions) = align(&reading_chars, &surface_chars, &kinds) else {
+pub(crate) fn drop_added_marks(reading: &str, surface: &str) -> String {
+    let Some(aligned) = Aligned::with_marks(reading, surface) else {
         return surface.to_owned();
     };
-    // 読みに打った記号か。読みの中の同じ文字に当たっている。
-    let typed = |index: usize| {
-        positions[index + 1] == positions[index] + 1
-            && to_hiragana(reading_chars[positions[index]]) == to_hiragana(surface_chars[index])
-    };
-    // model が出した記号か。読みに打った記号ではない。
-    let made = |index: usize| kinds[index] == Kind::Mark && !typed(index);
-    let count = surface_chars.len();
-    let mut kept = String::with_capacity(surface.len());
-    let mut start = 0;
-    while start < count {
-        if !made(start) {
-            kept.push(surface_chars[start]);
-            start += 1;
-            continue;
-        }
-        let mut end = start + 1;
-        while end < count && made(end) {
-            end += 1;
-        }
+    let kept = aligned.replacing(&aligned.made_mark_runs(), |run| {
         // model がかなから作った記号は、読みの 1 文字以上に当たる。
-        if positions[end] > positions[start] {
-            kept.extend(&surface_chars[start..end]);
+        if aligned.read(run).is_empty() {
+            &[]
+        } else {
+            &aligned.surface[run.clone()]
         }
-        start = end;
-    }
+    });
     if kept.is_empty() {
         surface.to_owned()
     } else {
@@ -474,58 +555,28 @@ pub(crate) struct MadeMarks {
 
 /// 表記の中の、model がかなから作った記号を調べる。かなから作った記号が無いときは、`None` を返す。
 ///
-/// model が出した記号が続く所は、まとめて見る。読みに打った記号、model が足した、読みのどの文字にも当たらない記号、
+/// 読みに打った記号、model が足した、読みのどの文字にも当たらない記号、
 /// 読みが決まっている記号（「ぱーせんと」に当たる「%」）は、かなから作った記号に数えない。
 pub(crate) fn made_marks(reading: &str, surface: &str) -> Option<MadeMarks> {
-    let reading_chars: Vec<char> = reading.chars().collect();
-    let surface_chars: Vec<char> = surface.chars().collect();
-    let kinds = kinds(&surface_chars);
-    if !kinds.contains(&Kind::Mark) {
-        return None;
-    }
-    let positions = align(&reading_chars, &surface_chars, &kinds)?;
-    // 読みに打った記号か。読みの中の同じ文字に当たっている。
-    let typed = |index: usize| {
-        positions[index + 1] == positions[index] + 1
-            && to_hiragana(reading_chars[positions[index]]) == to_hiragana(surface_chars[index])
-    };
-    // model が出した記号か。読みに打った記号ではない。
-    let made = |index: usize| kinds[index] == Kind::Mark && !typed(index);
-    let count = surface_chars.len();
-    let mut restored = String::with_capacity(reading.len().max(surface.len()));
-    let (mut found, mut punctuation, mut emoji) = (false, false, false);
-    let mut start = 0;
-    while start < count {
-        if !made(start) {
-            restored.push(surface_chars[start]);
-            start += 1;
-            continue;
-        }
-        let mut end = start + 1;
-        while end < count && made(end) {
-            end += 1;
-        }
-        let marks = &surface_chars[start..end];
-        let read = &reading_chars[positions[start]..positions[end]];
-        let own_reading = match marks {
+    let aligned = Aligned::with_marks(reading, surface)?;
+    let mut runs = aligned.made_mark_runs();
+    runs.retain(|run| {
+        let read = aligned.read(run);
+        let own_reading = match &aligned.surface[run.clone()] {
             [mark] => mark_reading(*mark).is_some_and(|name| reads(read, name)),
             _ => false,
         };
-        if read.is_empty() || own_reading {
-            restored.extend(marks);
-        } else {
-            found = true;
-            punctuation |= marks.iter().any(|&c| PUNCTUATION.contains(c));
-            emoji |= marks.iter().any(|&c| is_emoji(c));
-            restored.extend(read);
-        }
-        start = end;
+        !read.is_empty() && !own_reading
+    });
+    if runs.is_empty() {
+        return None;
     }
-    found.then(|| MadeMarks {
-        restored,
-        whole: kinds.iter().all(|&kind| kind == Kind::Mark),
-        punctuation,
-        emoji,
+    let made = || runs.iter().flat_map(|run| &aligned.surface[run.clone()]);
+    Some(MadeMarks {
+        restored: aligned.replacing(&runs, |run| aligned.read(run)),
+        whole: aligned.kinds.iter().all(|&kind| kind == Kind::Mark),
+        punctuation: made().any(|&c| PUNCTUATION.contains(c)),
+        emoji: made().any(|&c| is_emoji(c)),
     })
 }
 
@@ -547,42 +598,26 @@ fn digit_runs(reading: &str, surface: &str) -> Vec<(Range<usize>, DigitRun)> {
     if !surface.bytes().any(|b| b.is_ascii_digit()) {
         return Vec::new();
     }
-    let reading_chars: Vec<char> = reading.chars().collect();
-    let surface_chars: Vec<char> = surface.chars().collect();
-    let kinds = kinds(&surface_chars);
-    let Some(positions) = align(&reading_chars, &surface_chars, &kinds) else {
+    let Some(aligned) = Aligned::new(reading, surface) else {
         return Vec::new();
     };
-    // 読みに打った文字か。読みの中の同じ文字に当たっている。
-    let typed = |index: usize| {
-        positions[index + 1] == positions[index] + 1
-            && reading_chars[positions[index]] == surface_chars[index]
-    };
-    let mut runs = Vec::new();
-    let mut at = 0;
-    let mut index = 0;
-    while index < surface_chars.len() {
-        if !surface_chars[index].is_ascii_digit() {
-            at += surface_chars[index].len_utf8();
-            index += 1;
-            continue;
-        }
-        let first = index;
-        while index < surface_chars.len() && surface_chars[index].is_ascii_digit() {
-            index += 1;
-        }
-        let kind = if (first..index).any(typed) {
-            DigitRun::Typed
-        } else if positions[index] > positions[first] {
-            DigitRun::Made
-        } else {
-            DigitRun::Added
-        };
-        // 半角の数字は、1 文字が 1 byte である。
-        runs.push((at..at + (index - first), kind));
-        at += index - first;
-    }
-    runs
+    let starts: Vec<usize> = surface.char_indices().map(|(at, _)| at).collect();
+    aligned
+        .runs(|index| aligned.surface[index].is_ascii_digit())
+        .into_iter()
+        .map(|run| {
+            let kind = if run.clone().any(|index| aligned.typed(index)) {
+                DigitRun::Typed
+            } else if aligned.read(&run).is_empty() {
+                DigitRun::Added
+            } else {
+                DigitRun::Made
+            };
+            // 半角の数字は、1 文字が 1 byte である。
+            let start = starts[run.start];
+            (start..start + run.len(), kind)
+        })
+        .collect()
 }
 
 /// 表記の中の、model がかなから作った半角の数字の並びを、範囲（byte）で返す。左から順に並ぶ。
@@ -594,6 +629,141 @@ pub(crate) fn made_digits(reading: &str, surface: &str) -> Vec<Range<usize>> {
         .filter(|&(_, kind)| kind == DigitRun::Made)
         .map(|(range, _)| range)
         .collect()
+}
+
+/// 数える語と、数の右にあるときの読み。
+///
+/// 数の読みの右の端を決めるために使う。数える語に、数の読みの一部が当たることがあるためである
+/// （「ごひゃくはちえん」の「五百円」の「円」に「はちえん」）。
+const COUNTERS: [(char, &[&str]); 20] = [
+    ('円', &["えん"]),
+    ('人', &["にん"]),
+    ('名', &["めい"]),
+    ('年', &["ねん"]),
+    ('月', &["がつ"]),
+    ('日', &["にち"]),
+    ('時', &["じ"]),
+    ('分', &["ふん", "ぷん"]),
+    ('回', &["かい"]),
+    ('階', &["かい", "がい"]),
+    ('個', &["こ"]),
+    ('枚', &["まい"]),
+    ('本', &["ほん", "ぼん", "ぽん"]),
+    ('冊', &["さつ"]),
+    ('台', &["だい"]),
+    ('件', &["けん"]),
+    ('番', &["ばん"]),
+    ('点', &["てん"]),
+    ('歳', &["さい"]),
+    ('号', &["ごう"]),
+];
+
+/// `reading` の末尾が、数える語 `counter` の読みのときに、その読みの左の端の位置を返す。
+fn counter_start(counter: char, reading: &[char]) -> Option<usize> {
+    let (_, names) = COUNTERS.iter().find(|&&(c, _)| c == counter)?;
+    names.iter().find_map(|name| {
+        let at = reading.len().checked_sub(name.chars().count())?;
+        reads(&reading[at..], name).then_some(at)
+    })
+}
+
+/// 表記の中の、読みと値が違う数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Misread {
+    /// 表記の中の範囲（byte）。
+    pub range: Range<usize>,
+    /// 読みの値。
+    pub value: u128,
+    /// 左の語も、数の読みに入れたか。「八幡千円」は、「八幡」と「千円」とも読めるので、誤りとは決まらない。
+    pub joined: bool,
+}
+
+/// 表記の中の、読みと値が違う数を返す。左から順に並んでいて、重ならない。
+///
+/// model は、かなで打った数の桁を誤ることがある（「にひゃくはちえん」の「2008円」、「ごひゃくはちえん」の「五百円」）。
+/// 数の読みの左の部分を、別の語にすることもある（「はちまんせんえん」の「八幡千円」）。
+///
+/// 比べるのは、半角の数字がある数と、右が `COUNTERS` の語の数である。
+/// ほかの漢数字は、数ではない語（「一緒」「八百屋」）にもあるためである。
+/// 当たる読みが、位取りの数の読みでないとき（「ふたり」の「2人」）は、比べない。
+pub(crate) fn misread_numbers(reading: &str, surface: &str) -> Vec<Misread> {
+    if !surface.contains(is_number_char) {
+        return Vec::new();
+    }
+    let Some(aligned) = Aligned::new(reading, surface) else {
+        return Vec::new();
+    };
+    let starts: Vec<usize> = surface
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain([surface.len()])
+        .collect();
+    let text = |from: usize, to: usize| -> String {
+        let chars = aligned.reading.get(from..to).unwrap_or_default();
+        chars.iter().collect()
+    };
+    let mut misread: Vec<Misread> = Vec::new();
+    for run in aligned.runs(|index| is_number_char(aligned.surface[index])) {
+        let digits = aligned.surface[run.clone()]
+            .iter()
+            .any(char::is_ascii_digit);
+        let counter = aligned.surface.get(run.end).and_then(|&counter| {
+            counter_start(counter, &aligned.reading[..aligned.positions[run.end + 1]])
+        });
+        let end = match counter {
+            Some(end) => end,
+            None if digits => aligned.positions[run.end],
+            None => continue,
+        };
+        let written = written_value(&surface[starts[run.start]..starts[run.end]]);
+        // 数の読みがどこから始まるかは、左の語が漢字のとき、当て方だけでは決まらない（「おとなにじゅうよにん」）。
+        // 書かれた値の読みになる位置が 1 つでもあると、値は合っている。
+        let agreed = written.and_then(|written| {
+            aligned
+                .number_starts(run.start, end)
+                .find(|&at| reads_as(&text(at, end), written))
+        });
+        let read = |start: usize| kana_value(&text(aligned.positions[start], end));
+        let mut start = run.start;
+        let mut value = None;
+        let mut joined = false;
+        if agreed.is_none() {
+            value = read(start);
+            // 数の読みの途中から始まるとき（「に万三千円」「は六百円」）は、左のかなも、数の読みに入れる。
+            while value.is_none() && start > 0 && aligned.kinds[start - 1] == Kind::Hiragana {
+                start -= 1;
+                value = read(start);
+            }
+        }
+        // 左の語の読みが「…まん」で、数とつなげて 1 つの数になるとき（「八幡千円」）は、左の語も数にする。
+        // 100 より小さい数は、別の数のことが多いので、つなげない（「八幡三番」）。
+        if written.is_some_and(|written| written >= 100) {
+            let floor = misread.last().map_or(0, |one| one.range.end);
+            let number = agreed.unwrap_or(aligned.positions[start]);
+            let word = (0..start)
+                .filter(|&left| starts[left] >= floor)
+                .filter(|&left| aligned.may_be_tenthousands(left..start))
+                .find(|&left| {
+                    let word = kana_value(&text(aligned.positions[left], number));
+                    word.is_some_and(|value| value % 10_000 == 0 && value < 100_000_000)
+                        && read(left).is_some()
+                });
+            if let Some(left) = word {
+                (start, value, joined) = (left, read(left), true);
+            }
+        }
+        let range = starts[start]..starts[run.end];
+        if let Some(value) = value
+            && written_value(&surface[range.clone()]) != Some(value)
+        {
+            misread.push(Misread {
+                range,
+                value,
+                joined,
+            });
+        }
+    }
+    misread
 }
 
 /// 表記の中に、model が足した、読みのどの文字にも当たらない半角の数字があるか。
@@ -608,6 +778,7 @@ pub(crate) fn adds_digits(reading: &str, surface: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::number::kanji_numeral;
     use proptest::prelude::*;
 
     /// 範囲が 1 つの並び。
@@ -718,6 +889,231 @@ mod tests {
         assert_eq!(made_digits("3がつ3か", "3月3日"), []);
     }
 
+    #[test]
+    fn misread_numbers_finds_the_numbers_whose_value_is_not_the_value_of_the_reading() {
+        for (reading, surface, corrected) in [
+            ("にひゃくはちえん", "2008円", "208円"),
+            // 左に語が無いので、「に」が、表記のどこにも無い。
+            ("にひゃくはちえん", "百八円", "208円"),
+            ("ごうけいにひゃくはちえん", "合計2008円", "合計208円"),
+            ("ろっぴゃくにえん", "6002円", "602円"),
+            ("にひゃくえん", "二〇〇〇円", "200円"),
+            ("ごひゃくはちえん", "五百円", "508円"),
+            ("いちまんせんえん", "10000円", "11000円"),
+            ("いちまんごひゃくえん", "1500円", "10500円"),
+            ("いちまんにせんごひゃくえん", "122500円", "12500円"),
+            ("いちまんせんにん", "10000人", "11000人"),
+            // 数の途中の読みが、かなのまま残った表記。
+            ("にまんさんぜんえん", "に万三千円", "23000円"),
+            ("はっぴゃくろくじゅうえん", "は六百六十円", "860円"),
+            // 「まん」までの読みを、別の語にした表記。
+            ("はちまんせんななひゃくえん", "八幡千七百円", "81700円"),
+            ("さんまんさんぜんえん", "さんまん3000円", "33000円"),
+            ("にまんきゅうせんねん", "にマン9000年", "29000年"),
+            // 「円」のほかの、数える語の左の漢数字。
+            ("よんひゃくきゅうじゅういちにん", "四百九十人", "491人"),
+            ("ひゃくろくじゅういちまい", "百六十枚", "161枚"),
+            // 正しい数は、変えない。
+            (
+                "ひゃくえんとにひゃくはちえん",
+                "100円と2008円",
+                "100円と208円",
+            ),
+        ] {
+            let mut fixed = surface.to_owned();
+            for one in misread_numbers(reading, surface).into_iter().rev() {
+                fixed.replace_range(one.range, &one.value.to_string());
+            }
+            assert_eq!(fixed, corrected, "{reading} {surface}");
+        }
+    }
+
+    #[test]
+    fn misread_numbers_accepts_numbers_with_the_value_of_the_reading() {
+        for (reading, surface) in [
+            ("にひゃくはちえん", "208円"),
+            ("にひゃくはちえん", "二百八円"),
+            // 数字を 1 文字ずつ書いた漢数字。
+            ("にせんにじゅうろくねん", "二〇二六年"),
+            ("ひゃくえん", "一〇〇円"),
+            ("いちまんごひゃくえん", "一万500円"),
+            ("にまんえん", "2万円"),
+            ("せんえん", "千円"),
+            ("さんびゃくえん", "三百円"),
+            ("はっせんえん", "8千円"),
+            ("いちおくえん", "1億円"),
+            ("いっちょうえん", "1兆円"),
+            ("にせんにじゅうろくねん", "2026年"),
+            ("じゅうにがつさんじゅうにち", "12月30日"),
+            ("にじゅうよっか", "24日"),
+            ("よじ", "4時"),
+            ("くがつ", "9月"),
+            ("さんじゅっぷん", "30分"),
+            ("ごじゅうにん", "50人"),
+            ("ひゃくにち", "100日"),
+            ("せんにち", "1000日"),
+            ("ひゃくご", "100語"),
+            ("ひゃくごう", "100号"),
+            ("ひゃくしゃ", "100社"),
+            ("ひゃっこ", "100個"),
+            ("ひゃくぱーせんと", "100%"),
+        ] {
+            assert_eq!(misread_numbers(reading, surface), [], "{reading} {surface}");
+        }
+    }
+
+    /// `number` の読み。1 から 99,999 までである。
+    fn number_reading(number: usize) -> String {
+        const DIGITS: [&str; 10] = [
+            "",
+            "いち",
+            "に",
+            "さん",
+            "よん",
+            "ご",
+            "ろく",
+            "なな",
+            "はち",
+            "きゅう",
+        ];
+        if number >= 10_000 {
+            let rest = number_reading(number % 10_000);
+            return format!("{}まん{rest}", DIGITS[number / 10_000]);
+        }
+        let mut reading = String::new();
+        reading += match number / 1000 {
+            0 => "",
+            1 => "せん",
+            2 => "にせん",
+            3 => "さんぜん",
+            4 => "よんせん",
+            5 => "ごせん",
+            6 => "ろくせん",
+            7 => "ななせん",
+            8 => "はっせん",
+            _ => "きゅうせん",
+        };
+        reading += match number / 100 % 10 {
+            0 => "",
+            1 => "ひゃく",
+            2 => "にひゃく",
+            3 => "さんびゃく",
+            4 => "よんひゃく",
+            5 => "ごひゃく",
+            6 => "ろっぴゃく",
+            7 => "ななひゃく",
+            8 => "はっぴゃく",
+            _ => "きゅうひゃく",
+        };
+        if number / 10 % 10 > 1 {
+            reading += DIGITS[number / 10 % 10];
+        }
+        if number / 10 % 10 > 0 {
+            reading += "じゅう";
+        }
+        reading + DIGITS[number % 10]
+    }
+
+    #[test]
+    fn misread_numbers_accepts_numbers_next_to_any_word() {
+        // 数の左の語。読みの末尾が、数の読みの一部と同じかなの語と、数を含む語を入れてある。
+        let words = [
+            ("", ""),
+            ("大人", "おとな"),
+            ("令和", "れいわ"),
+            ("会議", "かいぎ"),
+            ("四国", "しこく"),
+            ("今日", "きょう"),
+            ("到着", "とうちゃく"),
+            ("山頂", "さんちょう"),
+            ("船長", "せんちょう"),
+            ("区長", "くちょう"),
+            ("豆腐一丁", "とうふいっちょう"),
+            ("奥", "おく"),
+            ("家族", "かぞく"),
+            ("午後", "ごご"),
+            ("会社に", "かいしゃに"),
+            ("以後", "いご"),
+            ("メニュー", "めにゅー"),
+            ("良い", "よい"),
+            ("第", "だい"),
+            ("約", "やく"),
+            ("駅から", "えきから"),
+            ("八幡", "はちまん"),
+        ];
+        let numbers = (1..=130).chain([200, 208, 365, 500, 999, 1000, 1500, 2026, 10_500, 24_000]);
+        let mut wrong = Vec::new();
+        for number in numbers {
+            let kanji = kanji_numeral(&number.to_string()).unwrap();
+            for (word, word_reading) in words {
+                // 「八幡」の右の 100 以上の数は、8 万の位の数の読みと同じである。
+                if word == "八幡" && number >= 100 {
+                    continue;
+                }
+                for (counter, counter_reading) in [("円", "えん"), ("人", "にん"), ("回", "かい")]
+                {
+                    let reading =
+                        format!("{word_reading}{}{counter_reading}", number_reading(number));
+                    for shown in [&kanji, &number.to_string()] {
+                        let surface = format!("{word}{shown}{counter}");
+                        let misread = misread_numbers(&reading, &surface);
+                        if !misread.is_empty() {
+                            wrong.push(format!("{reading} {surface} {misread:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{}: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(20)]
+        );
+    }
+
+    #[test]
+    fn misread_numbers_does_not_judge_words_that_are_not_read_as_numbers() {
+        for (reading, surface) in [
+            // 数の読みではない読み。
+            ("ふたり", "2人"),
+            ("ついたち", "1日"),
+            ("はつか", "20日"),
+            ("ようか", "8日"),
+            ("ひとつ", "1つ"),
+            ("なんばーわん", "ナンバー1"),
+            ("にさんにち", "23日"),
+            // 数の読みの左が、助詞か別の語の表記。
+            ("かいしゃにひゃくえん", "会社に百円"),
+            ("にひゃくはちえん", "に108円"),
+            ("きゅうひゃくえん", "旧百円"),
+            ("すうまんえん", "数万円"),
+            ("なんびゃくえん", "何百円"),
+            // 漢数字がある、数ではない語。
+            ("ごえん", "ご縁"),
+            ("やおやでひゃくえん", "八百屋で百円"),
+            ("にくまんひゃくえん", "肉まん百円"),
+            ("よいいちねん", "良い一年"),
+            ("よいいちにち", "良い1日"),
+            ("じゅうぶん", "十分"),
+            ("ひとり", "一人"),
+            ("よにん", "四人"),
+            ("にほん", "二本"),
+            ("せんねん", "千年"),
+            ("まんねんひつ", "万年筆"),
+            ("とおかかん", "十日間"),
+            ("いっしょにひゃくえん", "一緒に百円"),
+            ("まんいち", "万一"),
+            // 打った数字と、数字が無い表記。
+            ("100えん", "100円"),
+            ("3まんえん", "3万円"),
+            ("きのう", "昨日"),
+            ("", ""),
+        ] {
+            assert_eq!(misread_numbers(reading, surface), [], "{reading} {surface}");
+        }
+    }
+
     /// 文節を「表記（読み）」の形で並べる。
     fn split(reading: &str, surface: &str) -> Vec<String> {
         segments(reading, surface)
@@ -801,6 +1197,29 @@ mod tests {
     #[test]
     fn segments_keep_the_honorific_prefix_with_the_next_kanji() {
         assert_eq!(surfaces("おねがいします", "お願いします"), ["お願いします"]);
+        // 「お」「ご」の左が漢字、カタカナ、英字のときも、「お」「ご」の直前で区切る。
+        for (reading, surface, parts) in [
+            (
+                "まいにちおねがいします",
+                "毎日お願いします",
+                ["毎日", "お願いします"],
+            ),
+            (
+                "ほんじつごれんらくします",
+                "本日ご連絡します",
+                ["本日", "ご連絡します"],
+            ),
+            (
+                "めーるごかくにんください",
+                "メールご確認ください",
+                ["メール", "ご確認ください"],
+            ),
+            ("PCおとどけ", "PCお届け", ["PC", "お届け"]),
+        ] {
+            assert_eq!(surfaces(reading, surface), parts, "{reading}");
+        }
+        // 記号は、両側の文字とつなぐ。
+        assert_eq!(surfaces("（おねがい）", "（お願い）"), ["（お願い）"]);
         assert_eq!(
             surfaces("とりけしをおねがいします", "取り消しをお願いします"),
             ["取り消しを", "お願いします"]

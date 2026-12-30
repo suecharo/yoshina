@@ -1,1 +1,3 @@
 /target
+# 開発者の global の gitignore にある `Icon`（macOS の folder の icon の file）が、大文字と小文字を区別しない Mac で、`macos/icon/` に当たる。
+!/macos/icon/

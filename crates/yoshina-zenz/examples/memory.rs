@@ -7,9 +7,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use yoshina_core::candidate::{Candidate, candidate_list};
+use yoshina_core::candidate::{Target, shown_candidates};
 use yoshina_core::convert::{CANDIDATE_COUNT, convert};
-use yoshina_core::english::add_english;
+use yoshina_core::model::NoModel;
 use yoshina_zenz::{Zenz, default_model_path};
 
 /// 確保した byte の数を数える allocator。
@@ -64,16 +64,34 @@ fn measure<T>(name: &str, step: impl FnOnce() -> T) -> T {
     value
 }
 
+/// 読みの全体を 1 つの文節として、候補の一覧を作る。
+fn whole<'a>(reading: &'a str, first: &'a str) -> Target<'a> {
+    Target {
+        context: "",
+        reading,
+        typed: reading,
+        first,
+        model: first,
+        left: "",
+        right: "",
+    }
+}
+
 fn main() {
     let path = default_model_path();
     let mut zenz = measure("model を読み込む", || {
         Zenz::load(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
     });
+    // 表は、カタカナの語がある候補の一覧を、最初に作るときに作られる。
     measure(
         "カタカナの語と英語のつづりの表を作る",
         || {
-            let mut list = vec![Candidate::new("コミット")];
-            add_english(&mut list, "", "");
+            shown_candidates(
+                &mut NoModel,
+                whole("こみっと", "コミット"),
+                CANDIDATE_COUNT,
+                None,
+            );
         },
     );
     let reading = "あたらしいきかくのしりょうをかくにんしてください";
@@ -81,6 +99,6 @@ fn main() {
         convert(&mut zenz, "", reading)
     });
     measure("24 文字の読みの候補の一覧を作る", || {
-        candidate_list(&mut zenz, "", reading, &surface, CANDIDATE_COUNT, None)
+        shown_candidates(&mut zenz, whole(reading, &surface), CANDIDATE_COUNT, None)
     });
 }

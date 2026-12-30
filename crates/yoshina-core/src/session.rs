@@ -3,11 +3,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::candidate::{Candidate, candidate_list, push_typed_reading};
+use crate::candidate::{Candidate, Target, shown_candidates};
 use crate::composition::Composition;
 use crate::convert::{CANDIDATE_COUNT, convert};
 use crate::date::Date;
-use crate::english::add_english;
 use crate::key::{Key, KeyEvent};
 use crate::learning::{Confirmed, Considered, Learning, Preceding, Shown};
 use crate::model::{Model, context_tail};
@@ -64,6 +63,12 @@ impl ConvertedSegment {
         }
     }
 
+    /// 変換で最初に表示する表記を、学習が決めた表記にする。
+    fn show(&mut self, shown: Shown) {
+        self.candidates = vec![Candidate::new(shown.surface)];
+        self.considered = shown.considered;
+    }
+
     /// 変換で最初に表示した表記。
     fn shown(&self) -> &str {
         &self.candidates[0].surface
@@ -114,12 +119,7 @@ impl Conversion {
         let reading: String = segments.iter().map(|one| one.reading.as_str()).collect();
         let shown = learning.apply(model, context, &reading, &segments);
         for (segment, one) in self.segments[from..].iter_mut().zip(shown) {
-            let Shown {
-                surface,
-                considered,
-            } = one;
-            segment.candidates = vec![Candidate::new(surface)];
-            segment.considered = considered;
+            segment.show(one);
         }
     }
 
@@ -236,6 +236,12 @@ impl Input {
             Key::Down => Input::Down,
         }
     }
+}
+
+/// `event` が、入力先の cursor の左の 1 文字を消す key か。shift を押していても、1 文字を消す。
+fn erases_one_character(event: KeyEvent) -> bool {
+    let modifiers = event.modifiers;
+    event.key == Key::Backspace && !(modifiers.control || modifiers.option || modifiers.command)
 }
 
 /// 入力先の app が、yoshina が確定した表記を返したかを確かめるときに比べる、表記の末尾の文字の数の上限。
@@ -397,12 +403,13 @@ impl Context {
     /// 入力先の app から読んだ文字は、どの key でも使うのをやめる。次に入力を始めるときに、読み直す。
     fn passed_to_app(&mut self, event: KeyEvent) {
         self.left = None;
+        if erases_one_character(event) {
+            self.committed.pop();
+            return;
+        }
         let modifiers = event.modifiers;
         let modified = modifiers.control || modifiers.option || modifiers.command;
         match event.key {
-            Key::Backspace if !modified => {
-                self.committed.pop();
-            }
             Key::Enter | Key::Space if !modified => {}
             _ => self.committed.clear(),
         }
@@ -500,7 +507,7 @@ impl Session {
                 _ => {
                     context.passed_to_app(event);
                     // 確定の直後の backspace は、確定した文字を消す。ほかの key の後は、消した文字が分からない。
-                    if input == Input::Backspace {
+                    if erases_one_character(event) {
                         learning.erased();
                     } else {
                         learning.settle();
@@ -629,36 +636,26 @@ impl Session {
         let Some(conversion) = &mut self.conversion else {
             return;
         };
-        let left = format!(
-            "{}{}",
-            context.as_str(),
-            conversion.surface_before(conversion.focus)
-        );
         let typed = conversion.typed_reading(conversion.focus);
         // 同じ変換の中で、左と右にある表記。英語の候補に空白を入れるかを決める。
         let before = conversion.surface_before(conversion.focus);
+        let left = format!("{}{before}", context.as_str());
         let after: String = conversion.segments[conversion.focus + 1..]
             .iter()
             .map(ConvertedSegment::surface)
             .collect();
         let segment = &mut conversion.segments[conversion.focus];
         if !segment.listed {
-            let shown = segment.shown().to_owned();
-            segment.candidates = candidate_list(
-                model,
-                &left,
-                &segment.reading,
-                &segment.model,
-                CANDIDATE_COUNT,
-                today,
-            );
-            add_english(&mut segment.candidates, &before, &after);
-            push_typed_reading(&mut segment.candidates, &segment.reading, &typed);
-            if shown != segment.model {
-                // 学習で替えた表記を先頭に置く。2 番目は、model が作った表記になる。
-                segment.candidates.retain(|listed| listed.surface != shown);
-                segment.candidates.insert(0, Candidate::new(shown));
-            }
+            let target = Target {
+                context: &left,
+                reading: &segment.reading,
+                typed: &typed,
+                first: segment.shown(),
+                model: &segment.model,
+                left: &before,
+                right: &after,
+            };
+            segment.candidates = shown_candidates(model, target, CANDIDATE_COUNT, today);
             segment.selected = 0;
             segment.listed = true;
         }
@@ -705,11 +702,20 @@ impl Session {
         let (head, tail) = rest.split_at(split);
         let left = format!("{}{}", context.as_str(), conversion.surface_before(focus));
         let head_surface = convert(model, &left, head);
+        let head_segment = Segment {
+            reading: head.to_owned(),
+            surface: head_surface.clone(),
+        };
+        // 右に残った読みは、画面に表示する左の表記の続きとして変換する。
+        let shown_head = learning
+            .apply(model, &left, head, &[head_segment])
+            .pop()
+            .unwrap_or_default();
         // 長さを変えた文節は、1 つの文節のままにする。右に残った読みは、文節に分け直す。
         let tail_segments = if tail.is_empty() {
             Vec::new()
         } else {
-            let tail_surface = convert(model, &format!("{left}{head_surface}"), tail);
+            let tail_surface = convert(model, &format!("{left}{}", shown_head.surface), tail);
             converted_segments(tail, &tail_surface)
         };
         conversion.segments.truncate(focus);
@@ -718,6 +724,12 @@ impl Session {
             .push(ConvertedSegment::new(head.to_owned(), head_surface));
         conversion.segments.extend(tail_segments);
         conversion.learn(focus, learning, model, &left);
+        // 右の文節を足して調べ直すと、左の文節の表記が変わることがある。右の変換に使った表記を表示する。
+        // 英語のつづりの端の空白は、右の文節で決まるので、比べない。
+        let head = &mut conversion.segments[focus];
+        if head.shown().trim() != shown_head.surface.trim() {
+            head.show(shown_head);
+        }
     }
 
     /// 変換中の表記を確定して、読みを空にする。確定した表記を返す。
@@ -777,6 +789,13 @@ impl Session {
         };
         self.predictions.clear();
         self.response(true, commit)
+    }
+
+    /// 表示されている文字を確定する。次の入力先が有効になった後に、前の入力先の確定が遅れて来たときに呼ぶ。
+    ///
+    /// 確定した文字は、次の入力先の cursor の左に無いので、直前の文に足さない。学習には渡す。
+    pub fn commit_late(&mut self, learning: &mut Learning) -> Response {
+        learning.apart(|learning| self.commit(&mut Context::new(), learning))
     }
 
     fn response(&self, handled: bool, commit: String) -> Response {
@@ -1451,6 +1470,24 @@ mod tests {
         assert_eq!(model.calls[0].1, "5kgのこめ");
         // 変換を取り消すと、打ったときの表示に戻る。
         assert_eq!(press(&mut session, Key::Escape), shown("５ｋｇのこめ", 6));
+    }
+
+    #[test]
+    fn repeated_consonants_are_committed_and_converted_as_shown() {
+        for (keys, shown, halfwidth) in [
+            ("kusawww", "くさｗｗｗ", "クサwww"),
+            ("soudaneww", "そうだねｗｗ", "ソウダネww"),
+            ("ww", "ｗｗ", "ww"),
+        ] {
+            let mut session = typed(keys);
+            assert_eq!(session.session.composition.text(), shown);
+            assert_eq!(press(&mut session, Key::Enter), committed(shown), "{keys}");
+            let mut session = typed(keys);
+            let response = session.handle_key(KeyEvent::plain(Key::Space), &mut katakana());
+            assert_eq!(response.preedit, halfwidth, "{keys}");
+        }
+        // 続きのかなを打つと、「っ」になる。
+        assert_eq!(press(&mut typed("wwa"), Key::Enter), committed("っわ"));
     }
 
     #[test]
@@ -2584,6 +2621,46 @@ mod tests {
     }
 
     #[test]
+    fn late_commit_is_learned_without_changing_the_context() {
+        let dir = crate::store::testing::TempDir::new();
+        let mut session = Typing {
+            learning: Learning::open(&dir.0, 1_800_000_000),
+            ..Typing::default()
+        };
+        let mut late = Session::new();
+        std::mem::swap(&mut session.session, &mut late);
+        // 前の入力先で「かいぎ」を打ちかけて、次の入力先で「Secret99」を確定した後に、前の入力先の確定が来る。
+        for c in "kaigi".chars() {
+            let event = KeyEvent::plain(Key::Char(c));
+            late.handle_key(
+                event,
+                &mut NoModel,
+                &mut session.context,
+                &mut session.learning,
+            );
+        }
+        type_keys(&mut session, "Secret99");
+        press(&mut session, Key::Enter);
+        let response = late.commit_late(&mut session.learning);
+        assert_eq!(response, committed("かいぎ"));
+        assert_eq!(session.context.as_str(), "Secret99");
+        // 次の入力先の backspace は、「かいぎ」を消した key と数えない。
+        press(&mut session, Key::Backspace);
+        type_keys(&mut session, "desu");
+        press(&mut session, Key::Enter);
+        let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+        assert_eq!(
+            record,
+            "C\t1800000000\t\tかいぎ\t\t\tかいぎ\nC\t1800000000\t\tです\t\t\tです\n"
+        );
+        // 「かいぎ」は、予測の候補になる。
+        assert_eq!(
+            type_keys(&mut session, "ka").candidates,
+            [Candidate::described("かいぎ", "")]
+        );
+    }
+
+    #[test]
     fn clear_context_empties_the_context() {
         let mut session = with_context();
         session.context.clear();
@@ -3067,12 +3144,30 @@ mod tests {
         }
 
         #[test]
-        fn enter_commits_what_was_shown_when_nothing_is_pending(keys in "[a-z]{0,20}") {
+        fn enter_commits_what_was_shown_except_the_letter_n(
+            keys in "[a-z]{0,20}",
+            // cursor を左に動かして打つ key。子音の隣に子音が並ぶ。
+            moves in 0usize..4,
+            more in "[a-z]{0,3}",
+        ) {
             let mut session = Typing::new();
-            let shown = type_keys(&mut session, &keys).preedit;
+            type_keys(&mut session, &keys);
+            for _ in 0..moves {
+                press(&mut session, Key::Left);
+            }
+            if session.session.composition.is_empty() {
+                return Ok(());
+            }
+            let shown = match more.is_empty() {
+                true => session.session.composition.text(),
+                false => type_keys(&mut session, &more).preedit,
+            };
             let committed = press(&mut session, Key::Enter).commit;
-            if !shown.chars().any(|c| ('ａ'..='ｚ').contains(&c)) {
-                prop_assert_eq!(committed, shown);
+            // ひらがなにならなかった「n」は、「ん」になる。ほかの文字は、表示のとおりである。
+            prop_assert_eq!(committed.chars().count(), shown.chars().count());
+            for (committed, shown) in committed.chars().zip(shown.chars()) {
+                let expected = if committed == 'ん' && shown == 'ｎ' { 'ん' } else { shown };
+                prop_assert_eq!(committed, expected);
             }
         }
     }
@@ -3237,6 +3332,86 @@ mod tests {
     }
 
     #[test]
+    fn resized_segment_keeps_the_surface_that_the_rest_was_converted_after() {
+        // 「機能」は、文節の読みだけで調べると合い、右の読みも含めて調べると合わない。
+        fn score(_: &str, reading: &str, surface: &str) -> f64 {
+            match (surface.contains("機能"), reading) {
+                (false, _) | (true, "きのう") => 0.0,
+                (true, _) => -9.0,
+            }
+        }
+        let mut session = kinou_learned();
+        let mut model = words(&[("きのう", "昨日"), ("よる", "夜")]).scoring(score);
+        convert_keys(&mut session, &mut model, "kinounoyoru", 1);
+        let response = session.handle_key(shifted(Key::Left), &mut model);
+        assert_eq!(
+            model.calls.last(),
+            Some(&("機能機能".to_owned(), "のよる".to_owned()))
+        );
+        assert_eq!(response.preedit, "機能の夜");
+    }
+
+    #[test]
+    fn list_after_the_learned_surface_follows_the_shown_surface() {
+        // 「100円」に選び直した後は、「100円」の全角の表記を選べる。
+        let mut session = Typing::new();
+        let mut model = words(&[("ひゃくえん", "百円")]).listing(&["百円", "100円"]);
+        convert_keys(&mut session, &mut model, "hyakuenn", 2);
+        assert_eq!(press(&mut session, Key::Enter), committed("100円"));
+        let response = convert_keys(&mut session, &mut model, "hyakuenn", 2);
+        assert_eq!(
+            rows(&response),
+            [
+                ("100円", ""),
+                ("百円", ""),
+                ("ひゃくえん", "ひらがな"),
+                ("ヒャクエン", "カタカナ"),
+                ("１００円", "全角"),
+            ]
+        );
+        assert_eq!(response.candidate, Some(1));
+
+        // 日付の候補は、覚えた表記が先頭のときも、4 番目から並ぶ。表記と model の候補は、合わせて 8 個までである。
+        let surfaces = [
+            "昨日", "帰納", "気の", "木の", "黄の", "紀の", "器の", "機能",
+        ];
+        let mut model = words(&[("きのう", "昨日")]).listing(&surfaces);
+        let mut session = Typing::new();
+        session.set_today(Date::new(2026, 12, 30));
+        convert_keys(&mut session, &mut model, "kinou", 1);
+        while convert_keys(&mut session, &mut model, "", 1).preedit != "機能" {}
+        assert_eq!(press(&mut session, Key::Enter), committed("機能"));
+        let response = convert_keys(&mut session, &mut model, "kinou", 2);
+        let shown: Vec<&str> = rows(&response)
+            .iter()
+            .map(|&(surface, _)| surface)
+            .collect();
+        assert_eq!(shown[..4], ["機能", "昨日", "帰納", "2026/12/29"]);
+        let made = shown.iter().filter(|surface| surfaces.contains(surface));
+        assert_eq!(made.count(), CANDIDATE_COUNT);
+    }
+
+    #[test]
+    fn resized_segments_are_converted_with_the_shown_surface_on_the_left() {
+        // 「きのう」を「機能」に選び直した後に、文節を短くする。
+        let mut session = kinou_learned();
+        let mut model = words(&[("きのう", "昨日"), ("よる", "夜")]);
+        convert_keys(&mut session, &mut model, "kinounoyoru", 1);
+        while session.session.conversion.as_ref().unwrap().segments[0].reading != "きのう" {
+            session.handle_key(shifted(Key::Left), &mut model);
+        }
+        // 左の文節には、覚えた「機能」が表示されている。右の「のよる」は、「機能」の続きとして変換する。
+        assert_eq!(
+            session.session.conversion.as_ref().unwrap().surface(),
+            "機能の夜"
+        );
+        assert_eq!(
+            model.calls.last(),
+            Some(&("機能機能".to_owned(), "のよる".to_owned()))
+        );
+    }
+
+    #[test]
     fn english_spelling_chosen_once_is_shown_with_spaces() {
         let mut session = Typing::new();
         let mut model = words(&[("あたらしい", "新しい"), ("こみっと", "コミット")]).listing(&[
@@ -3262,6 +3437,8 @@ mod tests {
                 ("コミット", "カタカナ"),
                 ("Commit", ""),
                 ("こみっと", "ひらがな"),
+                // 表示した表記に半角の英字があるので、全角にした表記も並ぶ。
+                ("ｃｏｍｍｉｔ", "全角"),
                 ("COMMIT", "")
             ]
         );
@@ -3360,8 +3537,38 @@ mod tests {
         let learned = std::fs::read_to_string(dir.0.join("learned.tsv")).unwrap();
         assert_eq!(
             learned,
-            "1800000000\tR\tきのう\t機能\t0.000\t1\n1800000000\tP\t昨日\t機能\t1\n"
+            "1800000000\tR\tきのう\t機能\t0\t1\n1800000000\tP\t昨日\t機能\t1\n"
         );
+    }
+
+    #[test]
+    fn text_without_kana_is_not_recorded_as_the_context_after_any_erasing_key() {
+        // shift を押しながら押した backspace も、入力先の文字を 1 文字消す。
+        let erasing = [
+            KeyEvent::plain(Key::Backspace),
+            with(Key::Backspace, |m| m.shift = true),
+        ];
+        for event in erasing {
+            let dir = crate::store::testing::TempDir::new();
+            let mut session = Typing {
+                learning: Learning::open(&dir.0, 1_800_000_000),
+                ..Typing::default()
+            };
+            type_keys(&mut session, "Secret99");
+            assert_eq!(press(&mut session, Key::Enter), committed("Secret99"));
+            type_keys(&mut session, "desu");
+            assert_eq!(press(&mut session, Key::Enter), committed("です"));
+            assert_eq!(send(&mut session, event), Response::default());
+            assert_eq!(send(&mut session, event), Response::default());
+            assert_eq!(session.context.as_str(), "Secret99");
+            type_keys(&mut session, "masu");
+            assert_eq!(press(&mut session, Key::Enter), committed("ます"));
+
+            let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+            // `L` の行は、model に渡した文字の数である。確定の行に、保存しない文字は入らない。
+            assert!(!record.contains("99"), "{event:?}: {record}");
+            assert!(record.contains("X\t1800000000\t2\n"), "{event:?}: {record}");
+        }
     }
 
     /// 「あたらしいきかく」を「新しい企画」に変換して、確定した状態。

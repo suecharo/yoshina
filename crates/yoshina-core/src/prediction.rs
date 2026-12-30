@@ -10,7 +10,7 @@ use crate::romaji;
 use crate::store::{PredictionLine, Store, field};
 
 /// 入力中に並べる、予測の候補の数。
-pub const SHOWN: usize = 3;
+const SHOWN: usize = 3;
 /// 覚える組の数の上限。
 ///
 /// 組は、起動のときにすべて memory に読むので、memory の使用量と起動の時間が、組の数に比例する。
@@ -85,13 +85,18 @@ fn value(count: u32, last: u64, now: u64) -> f64 {
 /// 読みに、ひらがなにならなかった英字が残っているか。母音を打ち損ねた読みである（「ありがとうございまs」）。
 ///
 /// 変換の本体が受け取る読みは、ひらがなにならなかった英字が半角である。
-/// shift を押しながら打った英字の並びは、大文字で始まるので、小文字で始まる英字の並びを探す。
+/// shift を押しながら打った英字は、大文字で始まり、続けて打った英字、数字、記号が半角のまま並ぶ（「Node.js」）。
+/// 半角の文字の並びの中で、大文字より左にある、小文字で始まる英字の並びを探す。
 /// 数字のすぐ右の英字の並びは、単位なので、数えない（「5kg」）。
 pub(crate) fn has_unfinished_letters(reading: &str) -> bool {
     let mut previous = None;
+    // 続いている半角の文字の中に、大文字があったか。
+    let mut shifted = false;
     for c in reading.chars() {
+        shifted = c.is_ascii_graphic() && (shifted || c.is_ascii_uppercase());
         let starts_run = !previous.is_some_and(|p: char| p.is_ascii_alphanumeric());
-        if (c.is_ascii_lowercase() && starts_run) || matches!(c, 'ａ'..='ｚ' | 'Ａ'..='Ｚ') {
+        let unfinished = c.is_ascii_lowercase() && starts_run && !shifted;
+        if unfinished || matches!(c, 'ａ'..='ｚ' | 'Ａ'..='Ｚ') {
             return true;
         }
         previous = Some(c);
@@ -531,6 +536,8 @@ mod tests {
             ("ありgとう", "ありgとう"),
             ("kあいぎ", "k会議"),
             ("すごいw", "すごいw"),
+            // shift を押しながら打った英字から、かなで離れている。
+            ("Node.jsをつkう", "Node.jsをつkう"),
             // 読みの英字が全角のまま渡された組。
             ("ありがとうございまｓ", "ありがとうございまｓ"),
         ]);
@@ -545,11 +552,14 @@ mod tests {
             ("Slackでおくる", "Slackで送る"),
             ("Wi-Fiのせってい", "Wi-Fiの設定"),
             ("あたらしいPCをかう", "新しいPCを買う"),
+            // 半角のまま続けて打った、記号をはさむ小文字。
+            ("Node.jsをつかう", "Node.jsを使う"),
+            ("GitHub-actionsのせってい", "GitHub-actionsの設定"),
             // 数字のすぐ右の英字は、単位である。
             ("5kgのこめ", "5kgの米"),
             ("100kmはしる", "100km走る"),
         ]);
-        assert_eq!(predictions.pairs.len(), 5);
+        assert_eq!(predictions.pairs.len(), 7);
         assert_eq!(surfaces(&predictions, "5", "k"), ["5kgの米"]);
         assert_eq!(surfaces(&predictions, "Slack", ""), ["Slackで送る"]);
     }

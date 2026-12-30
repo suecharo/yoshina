@@ -13,7 +13,7 @@ pub fn corrected(reading: &str) -> String {
 /// 直した読みの 1 文字ごとに、その文字と、その文字になった、打ったままの読みの部分を返す。
 ///
 /// 直した読みの一部（文節の読み）から、打ったままの読みを求めるために使う。
-pub fn corrections(reading: &str) -> Vec<(char, &str)> {
+pub(crate) fn corrections(reading: &str) -> Vec<(char, &str)> {
     let mut pairs = Vec::with_capacity(reading.len() / 3);
     let mut chars = reading.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
