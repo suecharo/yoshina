@@ -16,7 +16,7 @@ brew install rust
 ## 2. repo を取ってくる
 
 ```bash
-git clone git@github.com:suecharo/yoshina.git
+git clone https://github.com/suecharo/yoshina.git
 cd yoshina
 ```
 
