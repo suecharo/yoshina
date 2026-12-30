@@ -10,6 +10,7 @@ use crate::english::add_english;
 use crate::key::{Key, KeyEvent};
 use crate::learning::{Confirmed, Considered, Learning, Shown};
 use crate::model::{Model, context_tail};
+use crate::prediction::Prediction;
 use crate::segment::{Segment, segments};
 use crate::typo::corrections;
 
@@ -20,16 +21,17 @@ pub struct Response {
     pub handled: bool,
     /// 確定する文字。確定しないときは空である。
     pub commit: String,
-    /// 下線付きで表示する文字。入力中は読みで、変換中は表記である。
+    /// 下線付きで表示する文字。入力中は読みで、変換中は表記で、予測の候補を選んでいる間は、選ばれている候補の表記である。
     pub preedit: String,
     /// `preedit` の中の cursor の位置。先頭から数えた文字の数である。
     pub cursor: usize,
     /// `preedit` の中の、選ばれている文節の範囲。先頭から数えた文字の数である。入力中は `None` である。
+    /// 予測の候補を選んでいる間は、`preedit` の全体である。
     pub selected: Option<Range<usize>>,
-    /// 候補の一覧。一覧を表示しないときは空である。
+    /// 候補の一覧。変換中の文節の候補か、入力中の予測の候補である。一覧を表示しないときは空である。
     pub candidates: Vec<Candidate>,
-    /// `candidates` の中の、選ばれている候補の位置。
-    pub candidate: usize,
+    /// `candidates` の中の、選ばれている候補の位置。入力中の予測の候補は、どれも選ばれていないので、`None` である。
+    pub candidate: Option<usize>,
 }
 
 /// 変換中の文節。
@@ -194,6 +196,8 @@ enum Input {
     Char(char),
     Space,
     ShiftSpace,
+    Tab,
+    ShiftTab,
     Enter,
     Escape,
     Backspace,
@@ -208,18 +212,20 @@ enum Input {
 }
 
 impl Input {
-    /// 文字を入れる key、shift+space、shift+左右の矢印のほかは、修飾 key を押すと、表に無い key になる。
+    /// 文字を入れる key、shift+space、shift+tab、shift+左右の矢印のほかは、修飾 key を押すと、表に無い key になる。
     fn read(event: KeyEvent) -> Self {
         let modifiers = event.modifiers;
         let control_or_option = modifiers.control || modifiers.option;
         match event.key {
             Key::Char(c) if c.is_ascii_graphic() && !control_or_option => Input::Char(c),
             Key::Space if modifiers.shift && !control_or_option => Input::ShiftSpace,
+            Key::Tab if modifiers.shift && !control_or_option => Input::ShiftTab,
             Key::Left if modifiers.shift && !control_or_option => Input::ShiftLeft,
             Key::Right if modifiers.shift && !control_or_option => Input::ShiftRight,
             _ if modifiers.shift || control_or_option => Input::Other,
             Key::Char(_) | Key::Other => Input::Other,
             Key::Space => Input::Space,
+            Key::Tab => Input::Tab,
             Key::Enter => Input::Enter,
             Key::Escape => Input::Escape,
             Key::Backspace => Input::Backspace,
@@ -288,6 +294,10 @@ pub struct Session {
     conversion: Option<Conversion>,
     /// 今日の日付。日付の候補を作るときに使う。`None` のときは、日付の候補を作らない。
     today: Option<Date>,
+    /// 入力中に表示する、予測の候補。
+    predictions: Vec<Prediction>,
+    /// `predictions` の中の、選ばれている候補の位置。予測の候補を選んでいないときは `None` である。
+    chosen: Option<usize>,
 }
 
 impl Session {
@@ -304,6 +314,7 @@ impl Session {
     ///
     /// 確定した文字と、入力先の app に渡す key に合わせて、`context` を変える。
     /// 変換のときに、`learning` が覚えた表記に替え、確定のときに、確定した表記を `learning` に覚えさせる。
+    /// 入力中は、`learning` が覚えた読みと表記の組から、予測の候補を探す。
     pub fn handle_key(
         &mut self,
         event: KeyEvent,
@@ -311,22 +322,44 @@ impl Session {
         context: &mut Context,
         learning: &mut Learning,
     ) -> Response {
+        let (handled, commit) = self.process(event, model, context, learning);
+        // 予測の候補を選んでいる間は、選ぶ前に表示した候補を、そのまま表示する。
+        if self.chosen.is_none() {
+            self.predict(learning);
+        }
+        self.response(handled, commit)
+    }
+
+    /// key を 1 つ処理する。yoshina が key を処理したかと、確定する文字を返す。
+    fn process(
+        &mut self,
+        event: KeyEvent,
+        model: &mut dyn Model,
+        context: &mut Context,
+        learning: &mut Learning,
+    ) -> (bool, String) {
         if event.modifiers.command {
             context.passed_to_app(event);
             learning.settle();
-            return self.response(false, String::new());
+            return (false, String::new());
         }
         let input = Input::read(event);
 
         if self.conversion.is_some() {
-            return self.handle_converting(input, model, context, learning);
+            return (
+                true,
+                self.handle_converting(input, model, context, learning),
+            );
+        }
+        if let Some(index) = self.chosen {
+            return (true, self.handle_choosing(input, index, context, learning));
         }
         if self.composition.is_empty() {
             return match input {
                 Input::Char(c) => {
                     learning.settle();
                     self.composition.insert(c);
-                    self.response(true, String::new())
+                    (true, String::new())
                 }
                 _ => {
                     context.passed_to_app(event);
@@ -336,7 +369,7 @@ impl Session {
                     } else {
                         learning.settle();
                     }
-                    self.response(false, String::new())
+                    (false, String::new())
                 }
             };
         }
@@ -355,6 +388,11 @@ impl Session {
                 conversion.learn(0, learning, model, context.as_str());
                 self.conversion = Some(conversion);
             }
+            Input::Tab | Input::Down => {
+                if !self.predictions.is_empty() {
+                    self.chosen = Some(0);
+                }
+            }
             Input::Enter => {
                 commit = self.commit_reading(context, learning);
             }
@@ -363,23 +401,64 @@ impl Session {
             Input::Left => self.composition.move_left(),
             Input::Right => self.composition.move_right(),
             Input::ShiftSpace
+            | Input::ShiftTab
             | Input::ShiftLeft
             | Input::ShiftRight
             | Input::Up
-            | Input::Down
             | Input::Other => {}
         }
-        self.response(true, commit)
+        (true, commit)
     }
 
-    /// 変換中の key を処理する。
+    /// 入力中に表示する、予測の候補を探し直す。入力中でないときは、候補を空にする。
+    fn predict(&mut self, learning: &Learning) {
+        self.predictions = match self.composition.typed_for_prediction() {
+            Some((head, letters)) if self.conversion.is_none() && !self.composition.is_empty() => {
+                learning.predict(&head, &letters)
+            }
+            _ => Vec::new(),
+        };
+    }
+
+    /// 予測の候補を選んでいる間の key を処理する。確定する文字を返す。
+    ///
+    /// `index` は、選ばれている候補の位置である。末尾の候補の次は、先頭の候補である。先頭の候補の前は、末尾の候補である。
+    fn handle_choosing(
+        &mut self,
+        input: Input,
+        index: usize,
+        context: &mut Context,
+        learning: &mut Learning,
+    ) -> String {
+        let count = self.predictions.len();
+        let mut commit = String::new();
+        match input {
+            Input::Tab | Input::Space | Input::Down => self.chosen = Some((index + 1) % count),
+            Input::ShiftTab | Input::ShiftSpace | Input::Up => {
+                self.chosen = Some((index + count - 1) % count);
+            }
+            Input::Enter => commit = self.commit_prediction(context, learning),
+            // 読みと cursor は、候補を選ぶ前のままである。
+            Input::Escape | Input::Backspace => self.chosen = None,
+            Input::Char(c) => {
+                commit = self.commit_prediction(context, learning);
+                // 次の読みを打ち始めたので、確定した文字を、消したかを見る対象から外す。
+                learning.settle();
+                self.composition.insert(c);
+            }
+            Input::Left | Input::Right | Input::ShiftLeft | Input::ShiftRight | Input::Other => {}
+        }
+        commit
+    }
+
+    /// 変換中の key を処理する。確定する文字を返す。
     fn handle_converting(
         &mut self,
         input: Input,
         model: &mut dyn Model,
         context: &mut Context,
         learning: &mut Learning,
-    ) -> Response {
+    ) -> String {
         let mut commit = String::new();
         match input {
             Input::Enter => commit = self.commit_conversion(Some(model), context, learning),
@@ -400,9 +479,9 @@ impl Session {
             Input::ShiftLeft | Input::ShiftRight => {
                 self.resize_segment(model, context, learning, input == Input::ShiftRight);
             }
-            Input::Other => {}
+            Input::Tab | Input::ShiftTab | Input::Other => {}
         }
-        self.response(true, commit)
+        commit
     }
 
     /// 選ばれている文節の、次の候補か、前の候補を選ぶ。候補の一覧は、その文節で最初に選ぶときに作る。
@@ -535,6 +614,19 @@ impl Session {
         commit
     }
 
+    /// 選ばれている予測の候補を確定して、読みを空にする。確定した表記を返す。
+    fn commit_prediction(&mut self, context: &mut Context, learning: &mut Learning) -> String {
+        let chosen = self.chosen.take();
+        let Some(prediction) = chosen.and_then(|index| self.predictions.get(index).cloned()) else {
+            return String::new();
+        };
+        learning.commit_prediction(context.as_str(), &self.composition.text(), &prediction);
+        self.composition.clear();
+        self.predictions.clear();
+        context.push(&prediction.surface);
+        prediction.surface
+    }
+
     /// 表示されている文字を確定する。入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
     ///
     /// 直前の文は残して、確定した文字を後ろに足す。
@@ -542,9 +634,12 @@ impl Session {
     pub fn commit(&mut self, context: &mut Context, learning: &mut Learning) -> Response {
         let commit = if self.conversion.is_some() {
             self.commit_conversion(None, context, learning)
+        } else if self.chosen.is_some() {
+            self.commit_prediction(context, learning)
         } else {
             self.commit_reading(context, learning)
         };
+        self.predictions.clear();
         self.response(true, commit)
     }
 
@@ -566,20 +661,43 @@ impl Session {
                     } else {
                         Vec::new()
                     },
-                    candidate: if conversion.listing {
-                        focused.selected
-                    } else {
-                        0
+                    candidate: conversion.listing.then_some(focused.selected),
+                }
+            }
+            None => {
+                // 予測の候補には、表記の文字の種類の説明を付けない。
+                let candidates = self
+                    .predictions
+                    .iter()
+                    .map(|prediction| Candidate::described(prediction.surface.as_str(), ""))
+                    .collect();
+                let chosen = self
+                    .chosen
+                    .and_then(|index| Some((index, self.predictions.get(index)?)));
+                match chosen {
+                    Some((index, prediction)) => {
+                        let length = prediction.surface.chars().count();
+                        Response {
+                            handled,
+                            commit,
+                            preedit: prediction.surface.clone(),
+                            cursor: length,
+                            selected: Some(0..length),
+                            candidates,
+                            candidate: Some(index),
+                        }
+                    }
+                    None => Response {
+                        handled,
+                        commit,
+                        preedit: self.composition.text(),
+                        cursor: self.composition.cursor(),
+                        selected: None,
+                        candidates,
+                        candidate: None,
                     },
                 }
             }
-            None => Response {
-                handled,
-                commit,
-                preedit: self.composition.text(),
-                cursor: self.composition.cursor(),
-                ..Response::default()
-            },
         }
     }
 }
@@ -596,8 +714,9 @@ mod tests {
     use crate::typo::corrected;
     use proptest::prelude::*;
 
-    const SPECIAL_KEYS: [Key; 9] = [
+    const SPECIAL_KEYS: [Key; 10] = [
         Key::Space,
+        Key::Tab,
         Key::Enter,
         Key::Escape,
         Key::Backspace,
@@ -694,7 +813,7 @@ mod tests {
     fn listed(candidates: &[&str], index: usize) -> Response {
         Response {
             candidates: candidates.iter().map(|&c| Candidate::new(c)).collect(),
-            candidate: index,
+            candidate: Some(index),
             ..converted(candidates[index])
         }
     }
@@ -720,7 +839,7 @@ mod tests {
         assert_eq!(parts[focus], candidates[index]);
         Response {
             candidates: candidates.iter().map(|&c| Candidate::new(c)).collect(),
-            candidate: index,
+            candidate: Some(index),
             ..segmented(parts, focus)
         }
     }
@@ -729,6 +848,39 @@ mod tests {
         Response {
             commit: commit.to_string(),
             ..shown("", 0)
+        }
+    }
+
+    /// 入力中の表示。読みの下に、予測の候補を表示している。どの候補も選ばれていない。
+    fn predicting(preedit: &str, cursor: usize, candidates: &[&str]) -> Response {
+        Response {
+            candidates: candidates
+                .iter()
+                .map(|&c| Candidate::described(c, ""))
+                .collect(),
+            ..shown(preedit, cursor)
+        }
+    }
+
+    /// 予測の候補を選んでいる間の表示。`index` の位置の候補が選ばれている。
+    fn choosing(candidates: &[&str], index: usize) -> Response {
+        Response {
+            candidate: Some(index),
+            ..predicting("", 0, candidates)
+        }
+        .with_preedit(candidates[index])
+    }
+
+    impl Response {
+        /// 表記の全体を、選ばれている文節として表示する。cursor は末尾にある。
+        fn with_preedit(self, surface: &str) -> Response {
+            let length = surface.chars().count();
+            Response {
+                preedit: surface.to_string(),
+                cursor: length,
+                selected: Some(0..length),
+                ..self
+            }
         }
     }
 
@@ -889,6 +1041,7 @@ mod tests {
             8 => any::<char>().prop_map(Key::Char),
             20 => proptest::char::range('!', '~').prop_map(Key::Char),
             3 => Just(Key::Space),
+            2 => Just(Key::Tab),
             1 => Just(Key::Up),
             1 => Just(Key::Down),
             2 => Just(Key::Enter),
@@ -1398,7 +1551,7 @@ mod tests {
                 ("キノウ", "カタカナ")
             ]
         );
-        assert_eq!(response.candidate, 1);
+        assert_eq!(response.candidate, Some(1));
         // 日付の候補を選んで確定する。
         next(&mut session);
         assert_eq!(next(&mut session).preedit, "2026/12/29");
@@ -1794,11 +1947,12 @@ mod tests {
 
         let mut session = kikaku();
         press(&mut session, Key::Left);
+        // 確定した文節の「きかくの」が、次の読みの予測の候補になる。
         assert_eq!(
             press(&mut session, Key::Char('k')),
             Response {
                 commit: "新しい企画の資料".to_string(),
-                ..shown("ｋ", 1)
+                ..predicting("ｋ", 1, &["企画の"])
             }
         );
 
@@ -2032,7 +2186,7 @@ mod tests {
         let second = space();
         assert_eq!(rows(&second), [("3.5", ""), ("３．５", "全角")]);
         assert_eq!(second.preedit, "３．５");
-        assert_eq!(second.candidate, 1);
+        assert_eq!(second.candidate, Some(1));
         // 末尾の候補の次は、先頭の候補である。
         assert_eq!(space().preedit, "3.5");
         assert_eq!(space().preedit, "３．５");
@@ -2380,21 +2534,23 @@ mod tests {
                     prop_assert!(selected.end <= length);
                     prop_assert_eq!(response.cursor, length);
                 }
-                if response.candidates.is_empty() {
-                    prop_assert_eq!(response.candidate, 0);
-                } else {
-                    // 候補の一覧を表示している間は、選ばれている候補が、選ばれている文節に表示されている。
-                    let selected = response.selected.clone().expect("変換中でない");
-                    let shown: String = response
-                        .preedit
-                        .chars()
-                        .skip(selected.start)
-                        .take(selected.len())
-                        .collect();
-                    prop_assert_eq!(&response.candidates[response.candidate].surface, &shown);
-                    for (index, candidate) in response.candidates.iter().enumerate() {
-                        prop_assert!(!response.candidates[..index].contains(candidate));
+                match response.candidate {
+                    // 選ばれている候補が無いのは、候補の一覧を表示していないときと、入力中に予測の候補を表示しているときである。
+                    None => prop_assert!(response.candidates.is_empty() || response.selected.is_none()),
+                    Some(index) => {
+                        // 選ばれている候補が、選ばれている文節に表示されている。
+                        let selected = response.selected.clone().expect("候補を選んでいない");
+                        let shown: String = response
+                            .preedit
+                            .chars()
+                            .skip(selected.start)
+                            .take(selected.len())
+                            .collect();
+                        prop_assert_eq!(&response.candidates[index].surface, &shown);
                     }
+                }
+                for (index, candidate) in response.candidates.iter().enumerate() {
+                    prop_assert!(!response.candidates[..index].contains(candidate));
                 }
                 if !response.handled {
                     // 処理しなかった key は、表示も確定も変えない。
@@ -2520,7 +2676,8 @@ mod tests {
             for _ in 0..presses {
                 response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
                 // 表示されている表記は、選ばれている候補である。
-                prop_assert_eq!(&response.candidates[response.candidate].surface, &response.preedit);
+                let index = response.candidate.expect("候補を選んでいない");
+                prop_assert_eq!(&response.candidates[index].surface, &response.preedit);
                 prop_assert_eq!(response.selected.clone(), Some(0..response.preedit.chars().count()));
             }
             // 日付の候補は 3 個で、同じ候補は並ばない。
@@ -2825,6 +2982,7 @@ mod tests {
             record,
             "C\t1800000000\t\tきのう\t昨日\t昨日\t機能\n\
              C\t1800000000\t機能\tです\t\t\tです\n\
+             X\t1800000000\t2\n\
              C\t1800000000\t\tきのう\t昨日\t機能\t機能\n"
         );
         let learned = std::fs::read_to_string(dir.0.join("learned.tsv")).unwrap();
@@ -2832,5 +2990,370 @@ mod tests {
             learned,
             "1800000000\tR\tきのう\t機能\t0.000\t1\n1800000000\tP\t昨日\t機能\t1\n"
         );
+    }
+
+    /// 「あたらしいきかく」を「新しい企画」に変換して、確定した状態。
+    fn atarasii_kikaku_committed() -> Typing {
+        let mut session = Typing::new();
+        let mut model = words(&[("あたらしい", "新しい"), ("きかく", "企画")]);
+        assert_eq!(
+            convert_keys(&mut session, &mut model, "atarasiikikaku", 1),
+            segmented(&["新しい", "企画"], 0)
+        );
+        assert_eq!(press(&mut session, Key::Enter), committed("新しい企画"));
+        session
+    }
+
+    /// 「あた」の予測の候補。
+    const ATARASII: [&str; 2] = ["新しい", "新しい企画"];
+
+    #[test]
+    fn typing_shows_the_predictions_and_keeps_the_reading() {
+        let mut session = atarasii_kikaku_committed();
+        assert_eq!(type_keys(&mut session, "a"), predicting("あ", 1, &ATARASII));
+        assert_eq!(
+            type_keys(&mut session, "t"),
+            predicting("あｔ", 2, &ATARASII)
+        );
+        assert_eq!(
+            type_keys(&mut session, "a"),
+            predicting("あた", 2, &ATARASII)
+        );
+        // 同じ読みの組と、残りが 1 文字の組は、候補にしない。
+        assert_eq!(
+            type_keys(&mut session, "rasii"),
+            predicting("あたらしい", 5, &["新しい企画"])
+        );
+        assert_eq!(type_keys(&mut session, "kika"), shown("あたらしいきか", 7));
+        assert_eq!(
+            press(&mut session, Key::Backspace),
+            predicting("あたらしいき", 6, &["新しい企画"])
+        );
+    }
+
+    #[test]
+    fn pending_letters_are_read_as_the_kana_they_can_become() {
+        let mut session = atarasii_kikaku_committed();
+        assert_eq!(type_keys(&mut session, "k"), predicting("ｋ", 1, &["企画"]));
+        assert_eq!(type_keys(&mut session, "i"), predicting("き", 1, &["企画"]));
+        assert_eq!(
+            type_keys(&mut session, "k"),
+            predicting("きｋ", 2, &["企画"])
+        );
+        assert_eq!(type_keys(&mut session, "a"), shown("きか", 2));
+        // 「s」から入るかなで続く読みは無い。
+        let mut session = atarasii_kikaku_committed();
+        assert_eq!(type_keys(&mut session, "kis"), shown("きｓ", 2));
+    }
+
+    #[test]
+    fn tab_chooses_the_first_prediction_and_then_the_next() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        assert_eq!(press(&mut session, Key::Tab), choosing(&ATARASII, 0));
+        assert_eq!(press(&mut session, Key::Tab), choosing(&ATARASII, 1));
+        // 末尾の候補の次は、先頭の候補である。
+        assert_eq!(press(&mut session, Key::Tab), choosing(&ATARASII, 0));
+        assert_eq!(press(&mut session, Key::Space), choosing(&ATARASII, 1));
+        assert_eq!(press(&mut session, Key::Down), choosing(&ATARASII, 0));
+        // 先頭の候補の前は、末尾の候補である。
+        assert_eq!(
+            send(&mut session, shifted(Key::Tab)),
+            choosing(&ATARASII, 1)
+        );
+        assert_eq!(
+            send(&mut session, shifted(Key::Space)),
+            choosing(&ATARASII, 0)
+        );
+        assert_eq!(press(&mut session, Key::Up), choosing(&ATARASII, 1));
+    }
+
+    #[test]
+    fn down_arrow_chooses_the_first_prediction() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        assert_eq!(press(&mut session, Key::Down), choosing(&ATARASII, 0));
+    }
+
+    #[test]
+    fn tab_and_down_arrow_do_nothing_without_predictions() {
+        let mut session = typed("ata");
+        for event in [
+            KeyEvent::plain(Key::Tab),
+            KeyEvent::plain(Key::Down),
+            shifted(Key::Tab),
+        ] {
+            assert_eq!(send(&mut session, event), shown("あた", 2), "{event:?}");
+        }
+        // 予測の候補が表示されていても、shift+tab、上の矢印、ctrl+tab は、候補を選ばない。
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        for event in [
+            shifted(Key::Tab),
+            KeyEvent::plain(Key::Up),
+            with(Key::Tab, |m| m.control = true),
+            with(Key::Down, |m| m.option = true),
+        ] {
+            assert_eq!(
+                send(&mut session, event),
+                predicting("あた", 2, &ATARASII),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_reading_passes_tab_to_the_app_after_a_prediction_was_committed() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        press(&mut session, Key::Tab);
+        assert_eq!(press(&mut session, Key::Enter), committed("新しい"));
+        assert_eq!(press(&mut session, Key::Tab), Response::default());
+    }
+
+    #[test]
+    fn enter_commits_the_chosen_prediction() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        press(&mut session, Key::Tab);
+        press(&mut session, Key::Tab);
+        assert_eq!(press(&mut session, Key::Enter), committed("新しい企画"));
+        // 確定した表記は、直前の文に入る。
+        assert_eq!(session.context.as_str(), "新しい企画新しい企画");
+        assert_eq!(press(&mut session, Key::Enter), Response::default());
+    }
+
+    #[test]
+    fn character_commits_the_chosen_prediction_and_starts_the_next_reading() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        press(&mut session, Key::Tab);
+        assert_eq!(
+            press(&mut session, Key::Char('n')),
+            Response {
+                commit: "新しい".to_string(),
+                ..shown("ｎ", 1)
+            }
+        );
+        assert_eq!(press(&mut session, Key::Char('o')), shown("の", 1));
+        assert_eq!(session.context.as_str(), "新しい企画新しい");
+    }
+
+    #[test]
+    fn escape_and_backspace_return_to_the_typed_reading() {
+        for key in [Key::Escape, Key::Backspace] {
+            let mut session = atarasii_kikaku_committed();
+            type_keys(&mut session, "ata");
+            press(&mut session, Key::Tab);
+            press(&mut session, Key::Tab);
+            assert_eq!(
+                press(&mut session, key),
+                predicting("あた", 2, &ATARASII),
+                "{key:?}"
+            );
+            // 候補を選び直すと、1 番目の候補が選ばれる。
+            assert_eq!(press(&mut session, Key::Tab), choosing(&ATARASII, 0));
+            press(&mut session, key);
+            assert_eq!(
+                press(&mut session, Key::Backspace),
+                predicting("あ", 1, &ATARASII)
+            );
+        }
+    }
+
+    #[test]
+    fn space_converts_the_typed_reading_while_predictions_are_shown() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        let mut model = katakana();
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("アタ")
+        );
+        assert_eq!(model.calls, [("新しい企画".to_owned(), "あた".to_owned())]);
+        // 変換中の tab は、何もしない。
+        for event in [KeyEvent::plain(Key::Tab), shifted(Key::Tab)] {
+            assert_eq!(session.handle_key(event, &mut model), converted("アタ"));
+        }
+        // 変換を取り消すと、入力中に戻って、予測の候補を表示し直す。
+        assert_eq!(
+            press(&mut session, Key::Escape),
+            predicting("あた", 2, &ATARASII)
+        );
+    }
+
+    #[test]
+    fn predictions_are_shown_only_while_the_cursor_is_at_the_end() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        assert_eq!(press(&mut session, Key::Left), shown("あた", 1));
+        assert_eq!(press(&mut session, Key::Tab), shown("あた", 1));
+        assert_eq!(
+            press(&mut session, Key::Right),
+            predicting("あた", 2, &ATARASII)
+        );
+    }
+
+    #[test]
+    fn other_keys_do_nothing_while_a_prediction_is_chosen() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        press(&mut session, Key::Tab);
+        for event in [
+            KeyEvent::plain(Key::Left),
+            KeyEvent::plain(Key::Right),
+            shifted(Key::Left),
+            shifted(Key::Right),
+            KeyEvent::plain(Key::Other),
+            with(Key::Tab, |m| m.control = true),
+            with(Key::Enter, |m| m.option = true),
+        ] {
+            assert_eq!(
+                send(&mut session, event),
+                choosing(&ATARASII, 0),
+                "{event:?}"
+            );
+        }
+        // cmd を押しながら打った key は、入力先の app に渡す。表示は変わらない。
+        assert_eq!(
+            send(&mut session, with(Key::Char('a'), |m| m.command = true)),
+            Response {
+                handled: false,
+                ..choosing(&ATARASII, 0)
+            }
+        );
+    }
+
+    #[test]
+    fn chosen_prediction_is_committed_when_the_input_source_changes() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        press(&mut session, Key::Tab);
+        assert_eq!(session.commit(), committed("新しい"));
+        assert_eq!(session.context.as_str(), "新しい企画新しい");
+        // 入力中の読みは、そのまま確定する。予測の候補は消える。
+        type_keys(&mut session, "ata");
+        assert_eq!(session.commit(), committed("あた"));
+    }
+
+    #[test]
+    fn committed_prediction_comes_first_the_next_time() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        press(&mut session, Key::Tab);
+        press(&mut session, Key::Tab);
+        assert_eq!(press(&mut session, Key::Enter), committed("新しい企画"));
+        assert_eq!(
+            type_keys(&mut session, "ata"),
+            predicting("あた", 2, &["新しい企画", "新しい"])
+        );
+    }
+
+    #[test]
+    fn prediction_erased_right_after_the_commit_is_not_counted() {
+        let mut session = atarasii_kikaku_committed();
+        type_keys(&mut session, "ata");
+        press(&mut session, Key::Tab);
+        press(&mut session, Key::Tab);
+        assert_eq!(press(&mut session, Key::Enter), committed("新しい企画"));
+        for _ in 0..5 {
+            assert_eq!(press(&mut session, Key::Backspace), Response::default());
+        }
+        assert_eq!(
+            type_keys(&mut session, "ata"),
+            predicting("あた", 2, &ATARASII)
+        );
+    }
+
+    #[test]
+    fn conversion_erased_right_after_the_commit_is_not_predicted() {
+        let mut session = atarasii_kikaku_committed();
+        // 「企画」の 1 文字を消すと、「企画」と「新しい企画」は覚えない。「新しい」は覚える。
+        press(&mut session, Key::Backspace);
+        assert_eq!(
+            type_keys(&mut session, "ata"),
+            predicting("あた", 2, &["新しい"])
+        );
+        press(&mut session, Key::Escape);
+        assert_eq!(type_keys(&mut session, "ki"), shown("き", 1));
+    }
+
+    #[test]
+    fn readings_committed_without_conversion_are_predicted_without_descriptions() {
+        let mut session = typed("arigatou");
+        assert_eq!(press(&mut session, Key::Enter), committed("ありがとう"));
+        let response = type_keys(&mut session, "ari");
+        assert_eq!(response, predicting("あり", 2, &["ありがとう"]));
+        assert_eq!(response.candidates[0].description, "");
+        assert_eq!(press(&mut session, Key::Tab), choosing(&["ありがとう"], 0));
+    }
+
+    #[test]
+    fn chosen_prediction_is_recorded_with_the_typed_reading() {
+        let dir = crate::store::testing::TempDir::new();
+        let mut session = Typing {
+            learning: Learning::open(&dir.0, 1_800_000_000),
+            ..Typing::default()
+        };
+        let mut model = words(&[("あたらしい", "新しい"), ("きかく", "企画")]);
+        convert_keys(&mut session, &mut model, "atarasiikikaku", 1);
+        press(&mut session, Key::Enter);
+        type_keys(&mut session, "at");
+        press(&mut session, Key::Tab);
+        assert_eq!(press(&mut session, Key::Enter), committed("新しい"));
+        // 確定した組は、次の key を処理するときに、予測の候補の file に足す。
+        type_keys(&mut session, "a");
+
+        let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+        assert_eq!(
+            record,
+            "C\t1800000000\t\tあたらしい\t新しい\t新しい\t新しい\tきかく\t企画\t企画\t企画\n\
+             P\t1800000000\t新しい企画\tあｔ\tあたらしい\t新しい\n"
+        );
+        let predictions = std::fs::read_to_string(dir.0.join("predictions.tsv")).unwrap();
+        assert_eq!(
+            predictions,
+            "1800000000\t1\tあたらしい\t新しい\n\
+             1800000000\t1\tきかく\t企画\n\
+             1800000000\t1\tあたらしいきかく\t新しい企画\n\
+             1800000000\t1\tあたらしい\t新しい\n"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn tab_then_escape_returns_to_the_typing_and_enter_commits_the_chosen(
+            keys in "[atkrsi]{1,8}",
+            tabs in 1usize..6,
+            escape in any::<bool>(),
+        ) {
+            let mut session = atarasii_kikaku_committed();
+            let typing = type_keys(&mut session, &keys);
+            prop_assert!(typing.candidates.len() <= 3);
+            prop_assert_eq!(typing.candidate, None);
+            // 予測の候補を表示しても、下線付きの読みは、候補が無いときと同じである。
+            let plain = type_keys(&mut Typing::new(), &keys);
+            prop_assert_eq!(&typing.preedit, &plain.preedit);
+            prop_assert_eq!(typing.cursor, plain.cursor);
+
+            let mut last = typing.clone();
+            for _ in 0..tabs {
+                last = press(&mut session, Key::Tab);
+            }
+            if typing.candidates.is_empty() {
+                prop_assert_eq!(&last, &typing);
+                return Ok(());
+            }
+            let index = (tabs - 1) % typing.candidates.len();
+            prop_assert_eq!(last.candidate, Some(index));
+            prop_assert_eq!(&last.preedit, &typing.candidates[index].surface);
+            prop_assert_eq!(&last.candidates, &typing.candidates);
+            if escape {
+                prop_assert_eq!(press(&mut session, Key::Escape), typing);
+            } else {
+                let surface = typing.candidates[index].surface.clone();
+                prop_assert_eq!(press(&mut session, Key::Enter), committed(&surface));
+            }
+        }
     }
 }

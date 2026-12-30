@@ -76,6 +76,32 @@ impl Composition {
         romaji::letters_to_halfwidth(&halfwidth_beside_digits(&text))
     }
 
+    /// 入力中の予測の候補を探すために、読みを 2 つに分けて返す。
+    ///
+    /// 返すのは、末尾に並ぶ、ひらがなになる前の英字より左の読みと、その英字である。左の読みは、`reading` と同じ形にする。
+    /// cursor が読みの末尾に無いときは、`None` を返す。予測の候補は、読みの続きだからである。
+    pub fn typed_for_prediction(&self) -> Option<(String, String)> {
+        if self.cursor != self.cells.len() {
+            return None;
+        }
+        let start = self
+            .cells
+            .iter()
+            .rposition(|cell| !matches!(cell, Cell::Pending(_)))
+            .map_or(0, |position| position + 1);
+        let head = Composition {
+            cells: self.cells[..start].to_vec(),
+            ..Self::default()
+        };
+        let letters = self.cells[start..]
+            .iter()
+            .map(|cell| match *cell {
+                Cell::Fixed(c) | Cell::Pending(c) | Cell::Halfwidth(c) => c,
+            })
+            .collect();
+        Some((head.reading(), letters))
+    }
+
     /// 読みの文字と、半角のまま入れた文字かの組を並べる。数字は、どちらも半角の文字で持つ。
     ///
     /// `finish` が真のときは、ひらがなになる前の英字を、続きが打たれないものとして決める。
@@ -228,6 +254,36 @@ mod tests {
         shown.push('|');
         shown.extend(text.chars().skip(composition.cursor()));
         shown
+    }
+
+    #[test]
+    fn typed_for_prediction_splits_off_the_pending_letters_at_the_end() {
+        let parts = |keys: &str| typed(keys).typed_for_prediction();
+        let pair = |head: &str, letters: &str| Some((head.to_owned(), letters.to_owned()));
+        assert_eq!(parts(""), pair("", ""));
+        assert_eq!(parts("ki"), pair("き", ""));
+        assert_eq!(parts("kin"), pair("き", "n"));
+        assert_eq!(parts("k"), pair("", "k"));
+        assert_eq!(parts("kky"), pair("っ", "ky"));
+        assert_eq!(parts("kitt"), pair("きっ", "t"));
+        // 左の読みは、変換に渡す読みと同じに、数字と英字を半角にする。
+        assert_eq!(parts("5k"), pair("5", "k"));
+        assert_eq!(parts("3.5m"), pair("3.5", "m"));
+        assert_eq!(parts("Slackd"), pair("Slackd", ""));
+        assert_eq!(parts("PCw"), pair("PC", "w"));
+    }
+
+    #[test]
+    fn typed_for_prediction_is_none_unless_the_cursor_is_at_the_end() {
+        let mut composition = typed("kyouh");
+        assert!(composition.typed_for_prediction().is_some());
+        composition.move_left();
+        assert_eq!(composition.typed_for_prediction(), None);
+        composition.move_right();
+        assert_eq!(
+            composition.typed_for_prediction(),
+            Some(("きょう".to_owned(), "h".to_owned()))
+        );
     }
 
     #[test]
@@ -641,6 +697,19 @@ mod tests {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn typed_for_prediction_head_is_the_start_of_the_reading(keys in "[a-z0-9.,-]{0,12}") {
+            let composition = typed(&keys);
+            let (head, letters) = composition.typed_for_prediction().unwrap();
+            // 末尾の英字を決める前の読みは、変換に渡す読みの先頭の部分である。
+            prop_assert!(composition.reading().starts_with(head.as_str()), "{} {}", composition.reading(), head);
+            prop_assert!(letters.chars().all(|c| c.is_ascii_lowercase()));
+            prop_assert_eq!(
+                head.chars().count() + letters.chars().count(),
+                composition.text().chars().count()
+            );
         }
 
         #[test]

@@ -6,11 +6,11 @@ yoshina は、macOS で使う日本語入力の IME である。かな漢字変�
 
 ## docs
 
-- [docs/architecture.md](docs/architecture.md): 変換の本体と macOS の IME の app の役割の分け方、model、学習の data を保存する file、build と test の制約
-- [docs/input.md](docs/input.md): 入力中と変換中の key の動き、ローマ字、記号、数字と数字の隣の記号、文節、候補の一覧
-- [docs/conversion.md](docs/conversion.md): 読みを表記に変換する方法、model に渡すものと model が返すもの、数字と記号と英字を含む読み、打ち間違いの読み、長い読み、直前の文、候補、英語の候補、学習、文節の分け方と文節の読みの求め方、model の差し替え
+- [docs/architecture.md](docs/architecture.md): 変換の本体と macOS の IME の app の役割の分け方、model、学習と予測の候補の data を保存する file、build と test の制約
+- [docs/input.md](docs/input.md): 入力中と変換中の key の動き、ローマ字、記号、数字と数字の隣の記号、文節、候補の一覧、入力中の予測の候補を選ぶ key
+- [docs/conversion.md](docs/conversion.md): 読みを表記に変換する方法、model に渡すものと model が返すもの、数字と記号と英字を含む読み、打ち間違いの読み、長い読み、直前の文、候補、英語の候補、学習、予測の候補になる読みと表記と並び、文節の分け方と文節の読みの求め方、model の差し替え
 - [docs/evaluation.md](docs/evaluation.md): 変換の精度を測る data と、一致の判定
-- [docs/development.md](docs/development.md): build、test、Mac に入れる手順、macOS が入力先を扱う順番を記録する手順、ローマ字の表と icon を直す手順、カタカナの語と英語のつづりの表を作り直す手順、学習の data を消す手順、学習の時間を測る手順、変換を試す手順、精度を測る手順
+- [docs/development.md](docs/development.md): build、test、Mac に入れる手順、macOS が入力先を扱う順番を記録する手順、ローマ字の表と icon を直す手順、カタカナの語と英語のつづりの表を作り直す手順、学習の data を消す手順、学習と予測の候補の時間を測る手順、変換を試す手順、精度を測る手順
 
 ## 辞書から作った data
 

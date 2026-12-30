@@ -1,7 +1,9 @@
 //! 学習の data の file。
 //!
-//! file は 2 種類ある。確定の記録は、1 日に 1 つの file で、確定のたびに 1 行を足す。
-//! 覚えた内容は、1 つの file で、覚えるたびに 1 行を足す。起動のときに読むのは、覚えた内容の file だけである。
+//! file は 3 種類ある。確定の記録は、1 日に 1 つの file で、確定のたびに 1 行を足す。
+//! 覚えた内容は、1 つの file で、覚えるたびに 1 行を足す。
+//! 予測の候補は、1 つの file で、確定のたびに、覚える組ごとに 1 行を足す。
+//! 起動のときに読むのは、覚えた内容の file と、予測の候補の file である。
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -11,6 +13,8 @@ use crate::learning::{Event, KEEP_SECONDS};
 
 /// 覚えた内容の file の名前。
 const LEARNED_FILE: &str = "learned.tsv";
+/// 予測の候補の file の名前。
+const PREDICTIONS_FILE: &str = "predictions.tsv";
 /// 確定の記録の file の、名前の末尾。
 const RECORD_SUFFIX: &str = ".tsv";
 const DAY_SECONDS: u64 = 24 * 60 * 60;
@@ -25,6 +29,16 @@ pub struct RecordSegment<'a> {
     pub shown: &'a str,
     /// 確定した表記。
     pub confirmed: &'a str,
+}
+
+/// 予測の候補の file の 1 行。読みと表記の組を、`count` 回確定したことを表す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PredictionLine<'a> {
+    /// 組を最後に確定した日時。
+    pub time: u64,
+    pub count: u32,
+    pub reading: &'a str,
+    pub surface: &'a str,
 }
 
 /// 学習の data を置く dir。
@@ -43,7 +57,7 @@ pub fn learning_dir() -> PathBuf {
 }
 
 /// tab と改行を、空白にする。1 行の中の区切りに使うためである。
-fn field(text: &str) -> String {
+pub(crate) fn field(text: &str) -> String {
     text.replace(['\t', '\n', '\r'], " ")
 }
 
@@ -103,6 +117,20 @@ impl Store {
         file.write_all(format!("{line}\n").as_bytes())
     }
 
+    /// `name` の file を、`text` で書き直す。途中で止まっても、元の file が残るように、別の file に書いてから置き換える。
+    fn replace(&self, name: &str, text: &str) -> std::io::Result<()> {
+        let temporary = self.dir.join(format!("{name}.new"));
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&temporary)?.write_all(text.as_bytes())?;
+        fs::rename(&temporary, self.dir.join(name))
+    }
+
     /// 確定の記録に、1 行を足す。
     pub fn append_record(
         &self,
@@ -128,6 +156,27 @@ impl Store {
     /// 確定の記録に、直前の確定の末尾の `count` 文字を、ユーザーが消したことを足す。
     pub fn append_erased(&self, time: u64, count: usize) -> std::io::Result<()> {
         self.append(&record_name(time), &format!("X\t{time}\t{count}"))
+    }
+
+    /// 確定の記録に、ユーザーが予測の候補を選んで確定したことを足す。
+    ///
+    /// `typed` は、候補を選んだときに表示していた読みである。`reading` と `surface` は、選んだ候補の読みと表記である。
+    pub fn append_predicted(
+        &self,
+        time: u64,
+        context: &str,
+        typed: &str,
+        reading: &str,
+        surface: &str,
+    ) -> std::io::Result<()> {
+        let line = format!(
+            "P\t{time}\t{}\t{}\t{}\t{}",
+            field(context),
+            field(typed),
+            field(reading),
+            field(surface)
+        );
+        self.append(&record_name(time), &line)
     }
 
     /// 覚えた内容に、1 行を足す。
@@ -159,23 +208,56 @@ impl Store {
         lines
     }
 
-    /// 覚えた内容の file を、`events` で書き直す。途中で止まっても、元の file が残るように、別の file に書いてから置き換える。
+    /// 覚えた内容の file を、`events` で書き直す。
     pub fn rewrite(&self, events: &[(u64, Event)]) -> std::io::Result<()> {
-        let temporary = self.dir.join(format!("{LEARNED_FILE}.new"));
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         let mut text = String::new();
         for (time, event) in events {
             text.push_str(&event_line(*time, event));
             text.push('\n');
         }
-        options.open(&temporary)?.write_all(text.as_bytes())?;
-        fs::rename(&temporary, self.dir.join(LEARNED_FILE))
+        self.replace(LEARNED_FILE, &text)
+    }
+
+    /// 予測の候補の file に、行を足す。
+    pub fn append_predictions(&self, lines: &[PredictionLine]) -> std::io::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let text: Vec<String> = lines.iter().map(prediction_line).collect();
+        self.append(PREDICTIONS_FILE, &text.join("\n"))
+    }
+
+    /// 予測の候補の file を読み、1 行ごとに `each` に渡す。file にあった行の数を返す。
+    ///
+    /// 読めない行は渡さない。file の全体を memory に持たずに、1 行ずつ読む。
+    pub fn load_predictions(&self, mut each: impl FnMut(PredictionLine)) -> usize {
+        let Ok(file) = fs::File::open(self.dir.join(PREDICTIONS_FILE)) else {
+            return 0;
+        };
+        let mut lines = 0;
+        for line in BufReader::new(file).lines() {
+            lines += 1;
+            let Ok(line) = line else {
+                continue;
+            };
+            if let Some(parsed) = parse_prediction(&line) {
+                each(parsed);
+            }
+        }
+        lines
+    }
+
+    /// 予測の候補の file を、`lines` で書き直す。
+    pub fn rewrite_predictions<'a>(
+        &self,
+        lines: impl IntoIterator<Item = PredictionLine<'a>>,
+    ) -> std::io::Result<()> {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&prediction_line(&line));
+            text.push('\n');
+        }
+        self.replace(PREDICTIONS_FILE, &text)
     }
 
     /// `now` から 1 年より前の日の、確定の記録の file を消す。
@@ -204,6 +286,33 @@ impl Store {
             }
         }
     }
+}
+
+/// 組を、予測の候補の file の 1 行にする。
+fn prediction_line(line: &PredictionLine) -> String {
+    format!(
+        "{}\t{}\t{}\t{}",
+        line.time,
+        line.count,
+        field(line.reading),
+        field(line.surface)
+    )
+}
+
+/// 予測の候補の file の 1 行を、組にする。読めない行は `None` を返す。
+fn parse_prediction(line: &str) -> Option<PredictionLine<'_>> {
+    let mut fields = line.split('\t');
+    let time = fields.next()?.parse().ok()?;
+    let count: u32 = fields.next()?.parse().ok()?;
+    let reading = fields.next()?;
+    let surface = fields.next()?;
+    let valid = fields.next().is_none() && count > 0 && !reading.is_empty() && !surface.is_empty();
+    valid.then_some(PredictionLine {
+        time,
+        count,
+        reading,
+        surface,
+    })
 }
 
 /// 出来事を、覚えた内容の file の 1 行にする。
@@ -463,6 +572,137 @@ mod tests {
         );
     }
 
+    /// 予測の候補の file から読める行と、file の行の数。
+    fn loaded_predictions(store: &Store) -> (Vec<(u64, u32, String, String)>, usize) {
+        let mut found = Vec::new();
+        let lines = store.load_predictions(|line| {
+            found.push((
+                line.time,
+                line.count,
+                line.reading.to_owned(),
+                line.surface.to_owned(),
+            ));
+        });
+        (found, lines)
+    }
+
+    fn prediction<'a>(
+        time: u64,
+        count: u32,
+        reading: &'a str,
+        surface: &'a str,
+    ) -> PredictionLine<'a> {
+        PredictionLine {
+            time,
+            count,
+            reading,
+            surface,
+        }
+    }
+
+    #[test]
+    fn predictions_appended_are_loaded_in_order() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        assert_eq!(loaded_predictions(&store), (Vec::new(), 0));
+        store.append_predictions(&[]).unwrap();
+        assert!(!dir.0.join(PREDICTIONS_FILE).exists());
+        store
+            .append_predictions(&[
+                prediction(NOW - 9, 1, "あたらしいきかく", "新しい企画"),
+                prediction(NOW - 9, 1, "あたらしい", "新しい"),
+            ])
+            .unwrap();
+        store
+            .append_predictions(&[prediction(NOW, 3, "こみっと", "commit message")])
+            .unwrap();
+        assert_eq!(
+            loaded_predictions(&store),
+            (
+                vec![
+                    (
+                        NOW - 9,
+                        1,
+                        "あたらしいきかく".to_owned(),
+                        "新しい企画".to_owned()
+                    ),
+                    (NOW - 9, 1, "あたらしい".to_owned(), "新しい".to_owned()),
+                    (NOW, 3, "こみっと".to_owned(), "commit message".to_owned()),
+                ],
+                3
+            )
+        );
+    }
+
+    #[test]
+    fn load_predictions_skips_broken_lines() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        for line in [
+            "",
+            "x\t1\tきのう\t機能",
+            "5\t0\tきのう\t機能",
+            "5\t-1\tきのう\t機能",
+            "5\t1\t\t機能",
+            "5\t1\tきのう\t",
+            "5\t1\tきのう",
+            "5\t1\tきのう\t機能\t余分",
+            "5\t2\tきのう\t機能",
+        ] {
+            store.append(PREDICTIONS_FILE, line).unwrap();
+        }
+        assert_eq!(
+            loaded_predictions(&store),
+            (vec![(5, 2, "きのう".to_owned(), "機能".to_owned())], 9)
+        );
+    }
+
+    #[test]
+    fn rewrite_predictions_replaces_the_file() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        store
+            .append_predictions(&[
+                prediction(NOW - 9, 1, "きのう", "機能"),
+                prediction(NOW - 8, 1, "きのう", "機能"),
+            ])
+            .unwrap();
+        store
+            .rewrite_predictions([prediction(NOW - 8, 2, "きのう", "機能")])
+            .unwrap();
+        assert_eq!(
+            loaded_predictions(&store),
+            (
+                vec![(NOW - 8, 2, "きのう".to_owned(), "機能".to_owned())],
+                1
+            )
+        );
+        assert!(!dir.0.join("predictions.tsv.new").exists());
+    }
+
+    #[test]
+    fn predicted_commits_are_appended_to_the_file_of_the_day() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let day = 20_817 * DAY_SECONDS;
+        store
+            .append_predicted(
+                day + 3,
+                "直前の文",
+                "あた",
+                "あたらしいきかく",
+                "新しい企画",
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("2026-12-30.tsv")).unwrap(),
+            format!(
+                "P\t{}\t直前の文\tあた\tあたらしいきかく\t新しい企画\n",
+                day + 3
+            )
+        );
+    }
+
     #[test]
     fn remove_old_records_removes_only_the_days_before_a_year_ago() {
         let dir = TempDir::new();
@@ -475,6 +715,7 @@ mod tests {
             "2026-12-30.tsv",
             "2024-01-01.tsv",
             "learned.tsv",
+            "predictions.tsv",
             "2024-01-01.txt",
             "2024-1-01x.tsv",
         ] {
@@ -493,7 +734,8 @@ mod tests {
                 "2024-1-01x.tsv",
                 "2025-12-30.tsv",
                 "2026-12-30.tsv",
-                "learned.tsv"
+                "learned.tsv",
+                "predictions.tsv"
             ]
         );
     }
@@ -511,6 +753,11 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&nested), 0o700);
         assert_eq!(mode(&nested.join(LEARNED_FILE)), 0o600);
+        let line = prediction(NOW, 1, "きのう", "機能");
+        store.append_predictions(&[line]).unwrap();
+        assert_eq!(mode(&nested.join(PREDICTIONS_FILE)), 0o600);
+        store.rewrite_predictions([line]).unwrap();
+        assert_eq!(mode(&nested.join(PREDICTIONS_FILE)), 0o600);
         assert_eq!(mode(&nested.join(record_name(NOW))), 0o600);
     }
 
@@ -590,6 +837,25 @@ mod tests {
         #[test]
         fn parse_event_never_panics(line in "\\PC*") {
             let _ = parse_event(&line);
+        }
+
+        #[test]
+        fn prediction_line_is_one_line_that_parses_back(
+            time in 0u64..4_000_000_000,
+            count in 1u32..100_000,
+            reading in any_text(),
+            surface in any_text(),
+        ) {
+            let line = prediction_line(&PredictionLine { time, count, reading: &reading, surface: &surface });
+            prop_assert!(!line.contains('\n'));
+            // tab と改行は、空白になる。
+            let expected = PredictionLine { time, count, reading: &field(&reading), surface: &field(&surface) };
+            prop_assert_eq!(parse_prediction(&line), Some(expected));
+        }
+
+        #[test]
+        fn parse_prediction_never_panics(line in "\\PC*") {
+            let _ = parse_prediction(&line);
         }
     }
 }

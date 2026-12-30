@@ -4,6 +4,7 @@ use yoshina_core::key::{Key, KeyEvent, Modifiers};
 
 // NSEvent の keyCode の値。
 const KEY_RETURN: u16 = 0x24;
+const KEY_TAB: u16 = 0x30;
 const KEY_SPACE: u16 = 0x31;
 const KEY_DELETE: u16 = 0x33;
 const KEY_ESCAPE: u16 = 0x35;
@@ -26,6 +27,7 @@ pub fn key_event(key_code: u16, text: &str, modifiers: u32) -> KeyEvent {
     let key = match key_code {
         KEY_RETURN | KEY_KEYPAD_ENTER => Key::Enter,
         KEY_SPACE => Key::Space,
+        KEY_TAB => Key::Tab,
         KEY_DELETE => Key::Backspace,
         KEY_ESCAPE => Key::Escape,
         KEY_LEFT_ARROW => Key::Left,
@@ -59,7 +61,6 @@ mod tests {
     // NSEvent の keyCode の値。US 配列の key である。
     const KEY_A: u16 = 0x00;
     const KEY_1: u16 = 0x12;
-    const KEY_TAB: u16 = 0x30;
     const KEY_FORWARD_DELETE: u16 = 0x75;
     const KEY_KEYPAD_1: u16 = 0x53;
 
@@ -79,6 +80,11 @@ mod tests {
             plain(Key::Enter)
         );
         assert_eq!(key_event(KEY_SPACE, " ", 0), plain(Key::Space));
+        assert_eq!(key_event(KEY_TAB, "\t", 0), plain(Key::Tab));
+        // shift を押しながら打った tab は、別の制御文字として届く。
+        let back_tab = key_event(KEY_TAB, "\u{19}", FLAG_SHIFT);
+        assert_eq!(back_tab.key, Key::Tab);
+        assert!(back_tab.modifiers.shift);
         assert_eq!(key_event(KEY_DELETE, "\u{7f}", 0), plain(Key::Backspace));
         assert_eq!(key_event(KEY_ESCAPE, "\u{1b}", 0), plain(Key::Escape));
         assert_eq!(
@@ -114,7 +120,6 @@ mod tests {
 
     #[test]
     fn key_event_other_keys_are_other() {
-        assert_eq!(key_event(KEY_TAB, "\t", 0), plain(Key::Other));
         assert_eq!(
             key_event(KEY_FORWARD_DELETE, "\u{f728}", 1 << 23),
             plain(Key::Other)

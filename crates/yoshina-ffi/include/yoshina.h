@@ -10,7 +10,7 @@
 // 読み込んだ model。
 typedef struct YoshinaModel YoshinaModel;
 
-// 直前の文と、学習で覚えた内容。process に 1 つ作る。
+// 直前の文と、学習で覚えた内容と、予測の候補に使う組。process に 1 つ作る。
 // macOS は、入力ソースが切り替わるたびに、入力先の入力の状態を作り直させる。
 // 直前の文と、学習で覚えた内容は、入力の状態を作り直しても残るように、入力の状態の外に持つ。
 typedef struct YoshinaContext YoshinaContext;
@@ -27,7 +27,7 @@ typedef struct {
     bool update_preedit;
     // 確定する文字。確定しないときは空である。
     const char *commit;
-    // 下線付きで表示する文字。入力中は読みで、変換中は表記である。
+    // 下線付きで表示する文字。入力中は読みで、変換中は表記で、予測の候補を選んでいる間は、選ばれている候補の表記である。
     const char *preedit;
     // preedit の中の cursor の位置。UTF-16 の単位で数える。
     uint32_t cursor;
@@ -35,11 +35,12 @@ typedef struct {
     // 選ばれている文節が無いときは、長さが 0 である。
     uint32_t selected_start;
     uint32_t selected_length;
-    // 候補の一覧。候補を改行で区切る。説明がある候補は、表記と説明を tab で区切る。
-    // 一覧を表示しないときは空である。
+    // 候補の一覧。変換中の文節の候補か、入力中の予測の候補である。
+    // 候補を改行で区切る。説明がある候補は、表記と説明を tab で区切る。一覧を表示しないときは空である。
     const char *candidates;
     // candidates の中の、選ばれている候補の位置。先頭が 0 である。
-    uint32_t candidate;
+    // 選ばれている候補が無いときは -1 である。入力中の予測の候補は、どれも選ばれていない。
+    int32_t candidate;
 } YoshinaResponse;
 
 // 西暦の日付。

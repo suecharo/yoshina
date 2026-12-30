@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::english;
+use crate::kana::has_kana;
 use crate::model::{CONTEXT_CHARS, Model};
+use crate::prediction::{Prediction, Predictions};
 use crate::segment::Segment;
 use crate::store::{RecordSegment, Store};
 
@@ -159,12 +161,18 @@ struct PairChoice {
 /// 直前の確定。確定の直後に、ユーザーが backspace で消したかを見るために持つ。
 #[derive(Debug, Clone, PartialEq)]
 struct Pending {
+    /// 確定した日時。
+    time: u64,
     /// 確定した文字の数。
     length: usize,
     /// ユーザーが backspace で消した文字の数。
     deleted: usize,
     /// 文節ごとの、確定した文字の中の先頭の位置と、文節を消したときに覚える出来事。
     segments: Vec<(usize, Vec<Event>)>,
+    /// 予測の候補に使う組。確定した文字の中の末尾の位置、読み、表記である。
+    ///
+    /// ユーザーが消した文字を含む組は、覚えない。
+    pairs: Vec<(usize, String, String)>,
 }
 
 /// 覚えた内容。process に 1 つ作り、key と一緒に、入力の状態に渡す。
@@ -183,16 +191,13 @@ pub struct Learning {
     ///
     /// 保存しない確定（かなが無い読み）の文字を、次の確定の直前の文として保存しないために数える。
     clean_tail: usize,
+    /// 入力中の予測の候補に使う、読みと表記の組。
+    predictions: Predictions,
     store: Option<Store>,
 }
 
 fn is_hiragana(c: char) -> bool {
     matches!(c, 'ぁ'..='ゖ' | 'ー')
-}
-
-/// かなが 1 文字でもあるか。
-fn has_kana(text: &str) -> bool {
-    text.chars().any(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ'))
 }
 
 /// 出来事から、替える確率の差の範囲を返す。返すのは、(その差までは替える, その差からは替えない) である。
@@ -266,6 +271,7 @@ impl Learning {
         };
         let lines = store.load(now, |time, event| learning.learn(time, event));
         store.remove_old_records(now);
+        learning.predictions = Predictions::open(store.clone(), now);
         if learning.count() > limit {
             // 古い出来事を消して、新しい `limit` 個を覚え直す。
             let mut events = learning.events();
@@ -651,10 +657,13 @@ impl Learning {
 
         let mut events: Vec<Event> = Vec::new();
         let mut pending: Vec<(usize, Vec<Event>)> = Vec::new();
+        let mut pairs: Vec<(usize, String, String)> = Vec::new();
         let mut start = 0;
         for (index, one) in segments.iter().enumerate() {
             let mut on_erase: Vec<Event> = Vec::new();
             if one.learnable {
+                let end = start + one.confirmed.chars().count();
+                pairs.push((end, one.reading.to_owned(), one.confirmed.to_owned()));
                 let left: String = segments[..index].iter().map(|s| s.confirmed).collect();
                 let right = segments.get(index + 1).map_or("", |next| next.confirmed);
                 self.observe(
@@ -684,11 +693,18 @@ impl Learning {
                 .collect();
             let _ = store.append_record(self.now, self.saved_context(context), &record);
         }
+        // 確定した全体も、予測の候補に使う。文節が 1 つのときは、文節の組と同じである。
+        if segments.len() > 1 && segments.iter().all(|one| one.learnable) {
+            let surface: String = segments.iter().map(|one| one.confirmed).collect();
+            pairs.push((length, reading, surface));
+        }
         self.clean_tail = (self.clean_tail + length).min(CONTEXT_CHARS);
         self.pending = Some(Pending {
+            time: self.now,
             length,
             deleted: 0,
             segments: pending,
+            pairs,
         });
     }
 
@@ -800,7 +816,51 @@ impl Learning {
             }];
             let _ = store.append_record(self.now, self.saved_context(context), &record);
         }
-        self.clean_tail = (self.clean_tail + committed.chars().count()).min(CONTEXT_CHARS);
+        let length = committed.chars().count();
+        self.clean_tail = (self.clean_tail + length).min(CONTEXT_CHARS);
+        self.pending = Some(Pending {
+            time: self.now,
+            length,
+            deleted: 0,
+            segments: Vec::new(),
+            pairs: vec![(length, reading.to_owned(), committed.to_owned())],
+        });
+    }
+
+    /// ユーザーが予測の候補を選んで確定した表記を、確定の記録に足す。
+    ///
+    /// `typed` は、候補を選んだときに表示していた読みである。学習が変換で表示する表記は、変えない。
+    pub fn commit_prediction(&mut self, context: &str, typed: &str, prediction: &Prediction) {
+        self.settle();
+        if let Some(store) = &self.store {
+            let _ = store.append_predicted(
+                self.now,
+                self.saved_context(context),
+                typed,
+                &prediction.reading,
+                &prediction.surface,
+            );
+        }
+        let length = prediction.surface.chars().count();
+        self.clean_tail = (self.clean_tail + length).min(CONTEXT_CHARS);
+        self.pending = Some(Pending {
+            time: self.now,
+            length,
+            deleted: 0,
+            segments: Vec::new(),
+            pairs: vec![(
+                length,
+                prediction.reading.clone(),
+                prediction.surface.clone(),
+            )],
+        });
+    }
+
+    /// 入力中の予測の候補を返す。
+    ///
+    /// `head` は、打った読みのうち、末尾の、ひらがなになる前の英字より左の部分である。`letters` は、その英字である。
+    pub fn predict(&self, head: &str, letters: &str) -> Vec<Prediction> {
+        self.predictions.candidates(self.now, head, letters)
     }
 
     /// 直前の文のうち、確定の記録に書いてよい、末尾の部分。
@@ -821,12 +881,21 @@ impl Learning {
 
     /// 直前の確定を、消したかを見る対象から外す。backspace のほかの key を処理するときに呼ぶ。
     ///
+    /// 確定した読みと表記の組を、予測の候補に使う組として覚える。ユーザーが消した文字を含む組は、覚えない。
     /// 確定の直後に、ユーザーが、文節の全体を backspace で消していたら、その文節の表記を、選ばなかった表記として覚える。
     /// ユーザーが、合わない表記を、消して打ち直すためである。
     pub fn settle(&mut self) {
         let Some(pending) = self.pending.take() else {
             return;
         };
+        let kept = pending.length.saturating_sub(pending.deleted);
+        let pairs: Vec<(&str, &str)> = pending
+            .pairs
+            .iter()
+            .filter(|(end, _, _)| *end <= kept)
+            .map(|(_, reading, surface)| (reading.as_str(), surface.as_str()))
+            .collect();
+        self.predictions.add(pending.time, &pairs);
         if pending.deleted == 0 {
             return;
         }
@@ -1580,6 +1649,194 @@ mod tests {
         assert_eq!(surfaces(&shown), ["昨日"]);
     }
 
+    /// 学習の無い、1 つの文節。
+    fn confirmed<'a>(reading: &'a str, surface: &'a str) -> Confirmed<'a> {
+        Confirmed {
+            reading,
+            model: surface,
+            shown: surface,
+            confirmed: surface,
+            considered: &[],
+            learnable: true,
+        }
+    }
+
+    /// 予測の候補の表記。
+    fn predicted(learning: &Learning, head: &str, letters: &str) -> Vec<String> {
+        learning
+            .predict(head, letters)
+            .into_iter()
+            .map(|prediction| prediction.surface)
+            .collect()
+    }
+
+    const NONE: [&str; 0] = [];
+
+    #[test]
+    fn confirmed_segments_and_the_whole_are_predicted_after_the_next_key() {
+        let mut learning = Learning::new();
+        learning.commit(
+            None,
+            "",
+            &[
+                confirmed("あたらしい", "新しい"),
+                confirmed("きかく", "企画"),
+            ],
+        );
+        // 確定の直後は、ユーザーが消すかもしれないので、まだ覚えない。
+        assert_eq!(predicted(&learning, "あた", ""), NONE);
+        learning.settle();
+        assert_eq!(predicted(&learning, "あた", ""), ["新しい", "新しい企画"]);
+        assert_eq!(predicted(&learning, "き", "k"), ["企画"]);
+        // 後から確定した組が、先に並ぶ。残りが 1 文字の組は、候補にしない。
+        learning.set_now(NOW + 1);
+        learning.commit(None, "", &[confirmed("きのう", "機能")]);
+        learning.settle();
+        assert_eq!(predicted(&learning, "き", ""), ["機能", "企画"]);
+        assert_eq!(predicted(&learning, "きの", ""), NONE);
+    }
+
+    #[test]
+    fn next_commit_also_settles_the_commit_before_it() {
+        let mut learning = Learning::new();
+        learning.commit(None, "", &[confirmed("あたらしい", "新しい")]);
+        learning.commit_plain("新しい", "きかくです", "きかくです");
+        assert_eq!(predicted(&learning, "あ", ""), ["新しい"]);
+        assert_eq!(predicted(&learning, "き", ""), NONE);
+    }
+
+    #[test]
+    fn segments_with_erased_characters_and_the_whole_are_not_predicted() {
+        let commit = |deleted: usize| {
+            let mut learning = Learning::new();
+            learning.commit(
+                None,
+                "",
+                &[
+                    confirmed("あたらしい", "新しい"),
+                    confirmed("きかく", "企画"),
+                ],
+            );
+            for _ in 0..deleted {
+                learning.erased();
+            }
+            learning.settle();
+            learning
+        };
+        // 1 文字でも消すと、消した文字を含む文節と、全体を覚えない。
+        for deleted in [1, 2] {
+            let learning = commit(deleted);
+            assert_eq!(predicted(&learning, "あ", ""), ["新しい"], "{deleted}");
+            assert_eq!(predicted(&learning, "き", ""), NONE, "{deleted}");
+        }
+        for deleted in [3, 5, 9] {
+            let learning = commit(deleted);
+            assert_eq!(predicted(&learning, "あ", ""), NONE, "{deleted}");
+            assert_eq!(predicted(&learning, "き", ""), NONE, "{deleted}");
+        }
+    }
+
+    #[test]
+    fn candidates_that_are_not_learnable_and_the_whole_with_them_are_not_predicted() {
+        let mut learning = Learning::new();
+        learning.commit(
+            None,
+            "",
+            &[
+                Confirmed {
+                    confirmed: "2026/12/29",
+                    learnable: false,
+                    ..confirmed("きのう", "昨日")
+                },
+                confirmed("かくにんした", "確認した"),
+            ],
+        );
+        learning.settle();
+        assert_eq!(predicted(&learning, "き", ""), NONE);
+        assert_eq!(predicted(&learning, "か", ""), ["確認した"]);
+    }
+
+    #[test]
+    fn commits_without_conversion_are_predicted_unless_erased() {
+        let mut learning = Learning::new();
+        learning.commit_plain("", "ありがとう", "ありがとう");
+        learning.settle();
+        assert_eq!(predicted(&learning, "あり", ""), ["ありがとう"]);
+        learning.commit_plain("", "よろしく", "よろしく");
+        learning.erased();
+        learning.settle();
+        assert_eq!(predicted(&learning, "よ", ""), NONE);
+        // かなが無い読みは、覚えない。
+        learning.commit_plain("", "password1", "password1");
+        learning.commit(None, "", &[confirmed("2026", "2026")]);
+        learning.settle();
+        assert_eq!(learning.predict("pass", ""), []);
+        assert_eq!(learning.predict("20", ""), []);
+    }
+
+    #[test]
+    fn chosen_predictions_are_counted_recorded_and_loaded_again() {
+        let dir = TempDir::new();
+        {
+            let mut learning = Learning::open(&dir.0, NOW);
+            learning.commit(
+                None,
+                "",
+                &[
+                    confirmed("あたらしい", "新しい"),
+                    confirmed("きかく", "企画"),
+                ],
+            );
+            learning.set_now(NOW + 1);
+            learning.commit(
+                None,
+                "新しい企画",
+                &[confirmed("あたらしいきのう", "新しい機能")],
+            );
+            learning.settle();
+            // 最後に確定した「新しい機能」が先に並ぶ。
+            let shown = learning.predict("あた", "");
+            assert_eq!(
+                shown
+                    .iter()
+                    .map(|one| one.surface.as_str())
+                    .collect::<Vec<_>>(),
+                ["新しい機能", "新しい", "新しい企画"]
+            );
+            learning.set_now(NOW + 60);
+            learning.commit_prediction("新しい企画新しい機能", "あた", &shown[2]);
+            learning.settle();
+            // 選んだ候補は、回数が増えて、先に並ぶ。
+            assert_eq!(
+                predicted(&learning, "あた", ""),
+                ["新しい企画", "新しい機能", "新しい"]
+            );
+            // 選んで確定して、すぐに消した候補は、数えない。
+            learning.set_now(NOW + 90);
+            learning.commit_prediction("", "あた", &shown[1]);
+            learning.erased();
+            learning.settle();
+            assert_eq!(
+                predicted(&learning, "あた", ""),
+                ["新しい企画", "新しい機能", "新しい"]
+            );
+        }
+        let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+        assert!(
+            record.contains(&format!(
+                "P\t{}\t新しい企画新しい機能\tあた\tあたらしいきかく\t新しい企画\n",
+                NOW + 60
+            )),
+            "{record}"
+        );
+        // 別の process が、同じ dir から読む。
+        let learning = Learning::open(&dir.0, NOW + 120);
+        assert_eq!(
+            predicted(&learning, "あた", ""),
+            ["新しい企画", "新しい機能", "新しい"]
+        );
+    }
+
     #[test]
     fn commits_are_recorded_and_the_learned_content_is_loaded_again() {
         let dir = TempDir::new();
@@ -1630,7 +1887,7 @@ mod tests {
         assert_eq!(
             record,
             format!(
-                "C\t{NOW}\t\tです\t\t\tです\nC\t{NOW}\tです\tよろしく\t\t\tよろしく\nC\t{NOW}\tですよろし\tね\t\t\tね\n"
+                "C\t{NOW}\t\tです\t\t\tです\nC\t{NOW}\tです\tよろしく\t\t\tよろしく\nX\t{NOW}\t1\nC\t{NOW}\tですよろし\tね\t\t\tね\n"
             )
         );
         assert!(!record.contains("090"));

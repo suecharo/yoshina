@@ -10,6 +10,7 @@ pub mod key;
 pub mod learning;
 pub mod model;
 mod number;
+pub mod prediction;
 pub mod romaji;
 pub mod segment;
 pub mod session;

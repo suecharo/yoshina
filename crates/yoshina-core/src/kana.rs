@@ -10,10 +10,23 @@ pub fn to_katakana(text: &str) -> String {
         .collect()
 }
 
+/// かなが 1 文字でもあるか。
+pub fn has_kana(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn has_kana_finds_hiragana_and_katakana() {
+        assert!(has_kana("100えん"));
+        assert!(has_kana("APIキー"));
+        assert!(!has_kana(""));
+        assert!(!has_kana("100%、API。ー"));
+    }
 
     #[test]
     fn to_katakana_hiragana_becomes_katakana() {

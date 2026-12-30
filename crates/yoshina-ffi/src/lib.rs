@@ -21,7 +21,7 @@ pub struct YoshinaModel {
     zenz: Zenz,
 }
 
-/// 直前の文と、学習で覚えた内容。process に 1 つ作る。
+/// 直前の文と、学習で覚えた内容と、予測の候補に使う組。process に 1 つ作る。
 pub struct YoshinaContext {
     context: Context,
     learning: Learning,
@@ -75,11 +75,12 @@ pub struct YoshinaResponse {
     /// 選ばれている文節が無いときは、長さが 0 である。
     pub selected_start: u32,
     pub selected_length: u32,
-    /// 候補の一覧。候補を改行で区切る。説明がある候補は、表記と説明を tab で区切る。
+    /// 候補の一覧。変換中の文節の候補か、入力中の予測の候補である。候補を改行で区切る。説明がある候補は、表記と説明を tab で区切る。
     /// 一覧を表示しないときは空である。同じ `YoshinaSession` の関数を次に呼ぶまで読める。
     pub candidates: *const c_char,
     /// `candidates` の中の、選ばれている候補の位置。先頭が 0 である。
-    pub candidate: u32,
+    /// 選ばれている候補が無いときは -1 である。入力中の予測の候補は、どれも選ばれていない。
+    pub candidate: i32,
 }
 
 /// 西暦の日付。
@@ -163,7 +164,10 @@ impl YoshinaSession {
             selected_start: to_u32(selected_start),
             selected_length: to_u32(selected_length),
             candidates: self.candidates.as_ptr(),
-            candidate: to_u32(response.candidate),
+            candidate: response
+                .candidate
+                .and_then(|index| i32::try_from(index).ok())
+                .unwrap_or(-1),
         }
     }
 }
@@ -179,7 +183,7 @@ fn empty_response() -> YoshinaResponse {
         selected_start: 0,
         selected_length: 0,
         candidates: c"".as_ptr(),
-        candidate: 0,
+        candidate: -1,
     }
 }
 
@@ -431,7 +435,8 @@ mod tests {
         candidates: Vec<String>,
         /// 候補の説明。`candidates` と同じ順に並ぶ。
         descriptions: Vec<String>,
-        candidate: u32,
+        /// 選ばれている候補の位置。選ばれている候補が無いときは -1 である。
+        candidate: i32,
     }
 
     fn seen(response: YoshinaResponse) -> Seen {
@@ -580,7 +585,7 @@ mod tests {
             selected: (0, 0),
             candidates: Vec::new(),
             descriptions: Vec::new(),
-            candidate: 0,
+            candidate: -1,
         }
     }
 
@@ -594,7 +599,7 @@ mod tests {
             selected: (0, 0),
             candidates: Vec::new(),
             descriptions: Vec::new(),
-            candidate: 0,
+            candidate: -1,
         }
     }
 
@@ -607,7 +612,7 @@ mod tests {
                 .iter()
                 .map(|&c| Candidate::new(c).description)
                 .collect(),
-            candidate: index as u32,
+            candidate: index as i32,
             ..converted(candidates[index])
         }
     }
@@ -886,7 +891,7 @@ mod tests {
                 Candidate::described("二", "説明"),
                 Candidate::described("三\n四\t五", "あ\tい\r\nう"),
             ],
-            candidate: 1,
+            candidate: Some(1),
             ..Response::default()
         });
         let candidates = unsafe { CStr::from_ptr(response.candidates) };
@@ -898,6 +903,7 @@ mod tests {
         assert_eq!(response.candidate, 1);
         let hidden = session.respond(Response::default());
         assert_eq!(unsafe { CStr::from_ptr(hidden.candidates) }.to_bytes(), b"");
+        assert_eq!(hidden.candidate, -1);
     }
 
     #[test]
@@ -1426,6 +1432,7 @@ mod tests {
                         Just(KEY_LETTER),
                         Just(KEY_RETURN),
                         Just(KEY_SPACE),
+                        Just(KEY_TAB),
                         Just(KEY_DELETE),
                         Just(KEY_ESCAPE),
                         Just(KEY_LEFT_ARROW),
@@ -1447,8 +1454,10 @@ mod tests {
                 prop_assert!(response.cursor as usize <= length);
                 let (start, selected) = response.selected;
                 prop_assert!((start + selected) as usize <= length);
-                if response.candidates.is_empty() {
-                    prop_assert_eq!(response.candidate, 0);
+                if response.candidate < 0 {
+                    // 選ばれている候補が無いのは、候補の一覧を表示していないときと、入力中に予測の候補を表示しているときである。
+                    prop_assert_eq!(response.candidate, -1);
+                    prop_assert!(response.candidates.is_empty() || selected == 0);
                 } else {
                     // 選ばれている候補が、選ばれている文節に表示されている。
                     let units: Vec<u16> = response.preedit.encode_utf16().collect();
@@ -1658,5 +1667,119 @@ mod tests {
         handle.key(KEY_ESCAPE, "\u{1b}", 0);
         handle.key(KEY_ESCAPE, "\u{1b}", 0);
         assert_eq!(handle.convert(&model, "iikanji").preedit, "良い感じ");
+    }
+
+    /// 入力中の表示。読みの下に、予測の候補を表示している。どの候補も選ばれていない。
+    fn predicting(preedit: &str, cursor: u32, candidates: &[&str]) -> Seen {
+        Seen {
+            candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            descriptions: vec![String::new(); candidates.len()],
+            ..shown(preedit, cursor)
+        }
+    }
+
+    /// 予測の候補を選んでいる間の表示。`index` の位置の候補が選ばれている。
+    fn choosing(candidates: &[&str], index: usize) -> Seen {
+        Seen {
+            candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            descriptions: vec![String::new(); candidates.len()],
+            candidate: index as i32,
+            ..converted(candidates[index])
+        }
+    }
+
+    #[test]
+    fn handle_key_tab_chooses_a_prediction_from_the_committed_readings() {
+        let handle = Handle::new();
+        handle.type_keys("arigatou");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("ありがとう"));
+        handle.type_keys("yorosiku");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("よろしく"));
+
+        // 入力中は、どの候補も選ばれていない。予測の候補には、説明が付かない。
+        assert_eq!(
+            handle.type_keys("ar"),
+            predicting("あｒ", 2, &["ありがとう"])
+        );
+        let tab = || handle.key(KEY_TAB, "\t", 0);
+        assert_eq!(tab(), choosing(&["ありがとう"], 0));
+        // 候補が 1 つのときは、次の候補も、前の候補も、同じ候補である。表示が変わらないので、設定し直さない。
+        let same = Seen {
+            update_preedit: false,
+            ..choosing(&["ありがとう"], 0)
+        };
+        assert_eq!(tab(), same);
+        assert_eq!(handle.key(KEY_TAB, "\u{19}", FLAG_SHIFT), same);
+        // esc で、打った読みに戻る。
+        assert_eq!(
+            handle.key(KEY_ESCAPE, "\u{1b}", 0),
+            predicting("あｒ", 2, &["ありがとう"])
+        );
+        assert_eq!(
+            handle.key(KEY_DOWN_ARROW, "\u{f701}", 0),
+            choosing(&["ありがとう"], 0)
+        );
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("ありがとう"));
+        // 読みが空のときの tab は、入力先の app に渡す。
+        assert_eq!(tab(), passed());
+    }
+
+    #[test]
+    fn commit_commits_the_chosen_prediction() {
+        let handle = Handle::new();
+        handle.type_keys("arigatou");
+        handle.key(KEY_RETURN, "\r", 0);
+        handle.type_keys("ari");
+        handle.key(KEY_TAB, "\t", 0);
+        // 入力ソースが切り替わると、選ばれている候補を確定する。
+        assert_eq!(handle.commit(), committed("ありがとう"));
+    }
+
+    #[test]
+    fn model_predicts_the_committed_whole_and_segments_and_loads_them_again() {
+        let model = LoadedModel::new();
+        let dir = LearningDir::new("predicted");
+        let handle = Handle::learning_in(&dir.0);
+        assert_eq!(
+            handle.convert(&model, "atarasiikikaku"),
+            segmented(&["新しい", "企画"], 0)
+        );
+        assert_eq!(
+            handle.key_with(model.0, KEY_RETURN, "\r", 0),
+            committed("新しい企画")
+        );
+        assert_eq!(
+            handle.type_keys("ata"),
+            predicting("あた", 2, &["新しい", "新しい企画"])
+        );
+        let tab = || handle.key_with(model.0, KEY_TAB, "\t", 0);
+        assert_eq!(tab(), choosing(&["新しい", "新しい企画"], 0));
+        assert_eq!(tab(), choosing(&["新しい", "新しい企画"], 1));
+        assert_eq!(
+            handle.key_with(model.0, KEY_RETURN, "\r", 0),
+            committed("新しい企画")
+        );
+        // 「きｋ」は、「きか」で始まる読みを探す。space は、打った読みを変換する。
+        assert_eq!(handle.type_keys("kik"), predicting("きｋ", 2, &["企画"]));
+        assert_eq!(handle.type_keys("a"), shown("きか", 2));
+        handle.type_keys("ku");
+        assert_eq!(
+            handle.key_with(model.0, KEY_SPACE, " ", 0),
+            converted("企画")
+        );
+        assert_eq!(
+            handle.key_with(model.0, KEY_RETURN, "\r", 0),
+            committed("企画")
+        );
+        // 確定した組は、次の key を処理するときに、file に足す。
+        handle.type_keys("a");
+        drop(handle);
+
+        // 組は、file から読み直せる。選んで確定した「新しい企画」が、先に並ぶ。
+        let reopened = Handle::learning_in(&dir.0);
+        assert_eq!(
+            reopened.type_keys("ata"),
+            predicting("あた", 2, &["新しい企画", "新しい"])
+        );
     }
 }

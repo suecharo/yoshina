@@ -11,6 +11,7 @@ struct Candidate {
 /// 候補の一覧を描く view。
 ///
 /// 変換の本体が返した候補と説明と、選ばれている候補の位置を描く。key と mouse の操作は受け取らない。
+/// 入力中の予測の候補は、どれも選ばれていないので、どの行も塗らない。
 final class CandidateListView: NSView {
     private static let font = NSFont.systemFont(ofSize: 16)
     private static let descriptionFont = NSFont.systemFont(ofSize: 12)
@@ -24,7 +25,8 @@ final class CandidateListView: NSView {
     private static let cornerRadius: CGFloat = 7
 
     private var candidates: [Candidate] = []
-    private var selected = 0
+    /// 選ばれている候補の位置。選ばれている候補が無いときは nil である。
+    private var selected: Int?
 
     override var isFlipped: Bool { true }
 
@@ -33,7 +35,7 @@ final class CandidateListView: NSView {
     }
 
     /// 候補を設定して、view の大きさを返す。
-    func update(candidates: [Candidate], selected: Int) -> NSSize {
+    func update(candidates: [Candidate], selected: Int?) -> NSSize {
         self.candidates = candidates
         self.selected = selected
         let widest = candidates.map { candidate -> CGFloat in
@@ -109,7 +111,7 @@ final class CandidateWindow {
     /// 候補の一覧を、入力先の文字の下に表示する。下に入らないときは、文字の上に表示する。
     ///
     /// `anchor` は、入力先の文字の、画面の上での位置である。
-    func show(candidates: [Candidate], selected: Int, anchor: NSRect) {
+    func show(candidates: [Candidate], selected: Int?, anchor: NSRect) {
         let size = list.update(candidates: candidates, selected: selected)
         let gap: CGFloat = 4
         var origin = NSPoint(x: anchor.minX, y: anchor.minY - gap - size.height)

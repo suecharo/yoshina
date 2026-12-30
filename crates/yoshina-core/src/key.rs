@@ -6,6 +6,7 @@ pub enum Key {
     /// 文字を入れる key。
     Char(char),
     Space,
+    Tab,
     Enter,
     Escape,
     Backspace,

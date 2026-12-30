@@ -94,7 +94,7 @@ cargo test -p yoshina-core english
 
 ## 学習の data を消す
 
-yoshina が覚えた内容をすべて消すときは、動いている yoshina を止めてから、`<学習の data を置く dir>` を消す。yoshina は、覚えた内容を memory にも持っているので、止めずに file だけを消すと、次の確定で、file を作り直す。`<学習の data を置く dir>` が既定の場所のときは、次のとおりである。
+yoshina が覚えた内容と、予測の候補に使う組をすべて消すときは、動いている yoshina を止めてから、`<学習の data を置く dir>` を消す。yoshina は、覚えた内容と組を memory にも持っているので、止めずに file だけを消すと、次の確定で、file を作り直す。`<学習の data を置く dir>` が既定の場所のときは、次のとおりである。
 
 ```bash
 killall yoshina
@@ -103,12 +103,20 @@ rm -r ~/.local/share/yoshina/learning
 
 macOS は、次に yoshina が使われたときに、yoshina を起動する。
 
-## 学習の時間を測る
+予測の候補に使う組だけを消すときは、同じ手順で、`<学習の data を置く dir>` の `predictions.tsv` だけを消す。
+
+## 学習と予測の候補の時間を測る
 
 学習を入れたときの、変換、確定、起動の時間を測る。覚えた内容は、乱数で作る。引数は、覚えた内容の file に入れる行の数である。
 
 ```bash
 cargo run --release -p yoshina-zenz --example learning 100000
+```
+
+予測の候補を探す時間、確定のときに組を足す時間、起動のときに読む時間、組が使う memory を測る。組は、乱数で作る。引数は、組の数である。
+
+```bash
+cargo run --release -p yoshina-core --example prediction 50000
 ```
 
 ## 変換を試す

@@ -152,7 +152,7 @@ final class YoshinaInputController: IMKInputController {
             replacementRange: unspecified)
     }
 
-    /// 候補の一覧を、選ばれている文節の下に表示する。候補が無いときは、一覧を消す。
+    /// 候補の一覧を、選ばれている文節の下に表示する。入力中の予測の候補は、読みの下に表示する。候補が無いときは、一覧を消す。
     private func showCandidates(_ response: YoshinaResponse, in client: any IMKTextInput) {
         // 1 行が 1 つの候補で、説明がある候補は、表記と説明を tab で区切ってある。
         let candidates = String(cString: response.candidates).split(separator: "\n").map { line in
@@ -169,7 +169,9 @@ final class YoshinaInputController: IMKInputController {
             // 文字の位置を返さない app では、mouse の位置に表示する。
             anchor = NSRect(origin: NSEvent.mouseLocation, size: .zero)
         }
-        CandidateWindow.shared.show(candidates: candidates, selected: Int(response.candidate), anchor: anchor)
+        // 入力中の予測の候補は、どれも選ばれていない。
+        let selected = response.candidate < 0 ? nil : Int(response.candidate)
+        CandidateWindow.shared.show(candidates: candidates, selected: selected, anchor: anchor)
     }
 
     private func setMark(_ style: Int, on text: NSMutableAttributedString, range: NSRange) {

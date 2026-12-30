@@ -260,9 +260,87 @@ pub fn finish(pending: &str) -> String {
     fixed
 }
 
+/// ひらがなになる前の英字 `pending` に続けて英字を打ったときに、入りうる文字の並びを、すべて返す。
+///
+/// 「k」は「か」「き」「きゃ」「っか」など、「n」は「な」「に」「ん」などである。
+/// 入力中の予測の候補を探すときに、打っている途中のかなを決めるために使う。
+pub fn continuations(pending: &str) -> Vec<String> {
+    let output = |row: &Row| -> String { row.output.chars().map(to_fullwidth).collect() };
+    let mut found = Vec::new();
+    for row in &TABLE.rows {
+        if !row.key.starts_with(pending) {
+            continue;
+        }
+        if row.pending.is_empty() {
+            found.push(output(row));
+            continue;
+        }
+        // 次の入力の先頭に英字を残す行（「kk」の「っ」と「k」）は、残した英字から入る文字を続ける。
+        for next in &TABLE.rows {
+            if next.pending.is_empty() && next.key.starts_with(&row.pending) {
+                found.push(format!("{}{}", output(row), output(next)));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuations_are_the_kana_that_the_pending_letters_can_become() {
+        let k = continuations("k");
+        for kana in [
+            "か",
+            "き",
+            "く",
+            "け",
+            "こ",
+            "きゃ",
+            "きょ",
+            "っか",
+            "っきゃ",
+        ] {
+            assert!(k.contains(&kana.to_owned()), "{kana}");
+        }
+        assert!(!k.contains(&"さ".to_owned()));
+        assert!(!k.contains(&"っ".to_owned()));
+        assert!(!k.contains(&"った".to_owned()));
+
+        let n = continuations("n");
+        for kana in ["な", "に", "の", "ん", "にゃ"] {
+            assert!(n.contains(&kana.to_owned()), "{kana}");
+        }
+        assert_eq!(
+            continuations("ky"),
+            ["きぃ", "きぇ", "きゃ", "きゅ", "きょ"]
+        );
+        assert_eq!(continuations("sh"), ["し", "しぇ", "しゃ", "しゅ", "しょ"]);
+        assert_eq!(continuations("kq"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn continuations_agree_with_typing_one_more_row() {
+        // 表のどの行も、行の途中まで打った英字の続きに入っている。
+        for row in rows() {
+            if !row.pending.is_empty() {
+                continue;
+            }
+            for (end, _) in row.key.char_indices().skip(1) {
+                let expected: String = row.output.chars().map(to_fullwidth).collect();
+                assert!(
+                    continuations(&row.key[..end]).contains(&expected),
+                    "{} {}",
+                    row.key,
+                    &row.key[..end]
+                );
+            }
+        }
+    }
     use proptest::prelude::*;
 
     /// 英字を順に打って、決まった文字と、ひらがなになる前の英字を返す。
