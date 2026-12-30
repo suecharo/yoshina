@@ -47,10 +47,6 @@ enum FrontApp {
 @objc(YoshinaInputController)
 final class YoshinaInputController: IMKInputController {
     private let session = yoshina_session_new()
-    #if YOSHINA_TRACE
-        /// 入力先に、下線付きの文字があるか。調査のときに、入力中の文字が無いときだけ、入力先に聞くために持つ。
-        private var composing = false
-    #endif
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
@@ -69,8 +65,10 @@ final class YoshinaInputController: IMKInputController {
         Trace.log("activate \(name)")
         super.activateServer(sender)
         #if YOSHINA_TRACE
-            // 入力先が有効になったときにも聞く。key を打たなくても、入力先が返す値を記録できる。
-            if let client = sender as? (any IMKTextInput) { Probe.ask(client, when: "activate") }
+            // 入力先が有効になったときにも読む。key を打たなくても、入力先が返す値を記録できる。
+            if let client = sender as? (any IMKTextInput) {
+                Probe.record(LeftText.read(client), when: "activate", used: nil)
+            }
         #endif
     }
 
@@ -95,23 +93,15 @@ final class YoshinaInputController: IMKInputController {
             yoshina_context_clear(Engine.context)
             Trace.log("clear-context")
         }
-        #if YOSHINA_TRACE
-            // 入力を始める key（空白のほかの、表示できる ASCII の文字）のときだけ聞く。
-            // 矢印や backspace を押し続けたときに、key ごとに入力先に聞かないためである。
-            let starts = event.characters?.unicodeScalars.first.map { (0x21...0x7e).contains($0.value) } ?? false
-            if !composing, starts, event.modifierFlags.intersection([.command, .control]).isEmpty {
-                Probe.ask(client, when: "key")
-            }
-        #endif
         let modifiers = UInt32(
             truncatingIfNeeded: event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue)
         let characters = event.characters ?? ""
         // 入力を始める key のときは、入力先の app から cursor の左の文字を読んで、変換の本体に渡す。
         // 入力を始める key かどうかと、読んだ文字を直前の文に使うかは、変換の本体が決める。
         if characters.withCString({ yoshina_session_starts_input(session, event.keyCode, $0, modifiers) }) {
-            let (app, left) = LeftText.read(client)
-            let used = yoshina_context_set_left_text(Engine.context, app, left)
-            Trace.log("left-text app=\(app) read=\(left == nil ? 0 : 1) used=\(used ? 1 : 0)")
+            let reading = LeftText.read(client)
+            let used = yoshina_context_set_left_text(Engine.context, reading.app, reading.left)
+            Probe.record(reading, when: "key", used: used)
         }
         let response = characters.withCString { text in
             yoshina_session_handle_key(
@@ -156,16 +146,15 @@ final class YoshinaInputController: IMKInputController {
             client.insertText(commit, replacementRange: unspecified)
             Probe.didCommit(commit, to: client)
         }
-        #if YOSHINA_TRACE
-            composing = response.preedit.pointee != 0
-        #endif
         updatePreedit(response, in: client)
         showCandidates(response, in: client)
         Trace.log(
             "applied commit=\(commit.utf16.count)"
                 + " preedit=\(response.update_preedit ? "\(String(cString: response.preedit).utf16.count)" : "same")"
                 + " cursor=\(response.cursor) segment=\(response.selected_start),\(response.selected_length)"
-                + " candidates=\(response.candidates.pointee == 0 ? 0 : 1) after \(Probe.ranges(client))")
+                + " candidates=\(response.candidates.pointee == 0 ? 0 : 1)"
+                + " \(Probe.sharing(of: CandidateWindow.shared.windowNumber))"
+                + " after \(Probe.ranges(client))")
     }
 
     private func updatePreedit(_ response: YoshinaResponse, in client: any IMKTextInput) {

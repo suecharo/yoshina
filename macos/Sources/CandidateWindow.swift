@@ -105,8 +105,14 @@ final class CandidateWindow {
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // 候補は、ユーザーが前に確定した表記を含むので、画面の共有と録画から外す。
+        // window を作るときに 1 回だけ設定する。window を表示した後に設定を変えても、macOS の window に伝わらないことがある。
+        panel.sharingType = .none
         panel.contentView = list
     }
+
+    /// window の番号。調査用の記録で、macOS が持つ window の設定を読むときに使う。
+    var windowNumber: Int { panel.windowNumber }
 
     /// 候補の一覧を、入力先の文字の下に表示する。下に入らないときは、文字の上に表示する。
     ///

@@ -1,27 +1,14 @@
 import Foundation
 import InputMethodKit
 
-/// 入力先の app が、cursor の左の文字を返すかを測る。調査のときだけ使う。
+/// 入力先の app が返した値を、調査用の記録に書く形にする。調査のときだけ使う。
 ///
-/// `YOSHINA_TRACE` を付けて build したときだけ、入力中の文字が無いときの key で、入力先に cursor の位置と左の文字を聞いて、
-/// 返った値を `Trace` の記録に書く。書くのは、app の bundle ID、返った位置と文字の数、改行と見えない文字の種類と数、
-/// yoshina が確定した文字と一致した文字の数と位置、呼び出しの時間である。
+/// `YOSHINA_TRACE` を付けて build したときだけ、`LeftText` が読んだ値と、key ごとの入力先の範囲と、
+/// 候補の一覧の window の共有の設定を、`Trace` の記録に書く。cursor の左の文字は、`LeftText` が読んだ値を使い、ここでは入力先に聞かない。
 /// 入力先が返した文字と、yoshina が確定した文字は書かない。
 enum Probe {
     #if YOSHINA_TRACE
-        /// 入力先に聞く、cursor の左の文字の数。
-        private static let leftLength = 40
-        /// cursor の位置を聞くと止まる恐れがある app。聞かない。
-        private static let skipped: Set<String> = [
-            "com.microsoft.word", "com.microsoft.excel", "com.microsoft.powerpoint",
-        ]
-        /// 1 回の呼び出しが、この秒数より長かった app には、次から聞かない。
-        private static let slowSeconds = 0.5
-        private static var slow: Set<String> = []
-        /// 1 つの app に聞く回数の上限と、聞いた回数。
-        private static let askLimit = 100
-        private static var asked: [String: Int] = [:]
-        /// app ごとの、yoshina が確定した文字の、末尾の `leftLength` 文字。入力先が返した文字と比べる。
+        /// app ごとの、yoshina が確定した文字の、末尾の `LeftText.length` 文字。入力先が返した文字と比べる。
         /// 測る途中で別の app に移っても比べられるように、app ごとに持つ。
         private static var committed: [String: String] = [:]
         /// 記録に、種類と数を書く文字。改行と、画面に見えない文字である。
@@ -60,15 +47,31 @@ enum Probe {
         private static func sameTail(_ one: ArraySlice<Unicode.Scalar>, _ other: ArraySlice<Unicode.Scalar>) -> Int {
             zip(one.reversed(), other.reversed()).prefix { $0 == $1 }.count
         }
+
+        private static func text(_ range: NSRange) -> String {
+            range.location == NSNotFound ? "none" : "\(range.location),\(range.length)"
+        }
     #endif
 
     /// 入力先が返す、選択の範囲と、入力中の文字の範囲。記録に書く形で返す。
     static func ranges(_ client: any IMKTextInput) -> String {
         #if YOSHINA_TRACE
-            func text(_ range: NSRange) -> String {
-                range.location == NSNotFound ? "none" : "\(range.location),\(range.length)"
-            }
             return "selected=\(text(client.selectedRange())) marked=\(text(client.markedRange()))"
+        #else
+            return ""
+        #endif
+    }
+
+    /// macOS が持つ、window の共有の設定。記録に書く形で返す。0 は、画面の共有と録画から外す設定である。
+    /// 画面に出ていない window は、`-` である。
+    static func sharing(of windowNumber: Int) -> String {
+        #if YOSHINA_TRACE
+            let windows =
+                CGWindowListCopyWindowInfo([.optionOnScreenOnly, .optionIncludingWindow], CGWindowID(windowNumber))
+                as? [[String: Any]] ?? []
+            let state = windows.first { ($0[kCGWindowNumber as String] as? Int) == windowNumber }
+                .flatMap { $0[kCGWindowSharingState as String] as? Int }
+            return "sharing=\(state.map { "\($0)" } ?? "-")"
         #else
             return ""
         #endif
@@ -78,59 +81,24 @@ enum Probe {
     static func didCommit(_ text: String, to client: any IMKTextInput) {
         #if YOSHINA_TRACE
             let app = client.bundleIdentifier() ?? "?"
-            committed[app] = String((committed[app, default: ""] + text).suffix(leftLength))
+            committed[app] = String((committed[app, default: ""] + text).suffix(LeftText.length))
         #endif
     }
 
-    /// 入力先に、cursor の位置と左の文字を聞いて、返った値を記録に書く。入力中の文字が無いときに呼ぶ。
-    /// `when` は、聞いた時（入力を始める key か、入力先が有効になった時か）で、記録に書く。
-    static func ask(_ client: any IMKTextInput, when: String) {
+    /// `LeftText` が入力先から読んだ値を、記録に書く。
+    ///
+    /// `when` は、読んだ時（入力を始める key か、入力先が有効になった時か）である。
+    /// `used` は、読んだ文字を直前の文に使ったかで、直前の文に渡していないときは nil である。
+    static func record(_ reading: LeftText.Reading, when: String, used: Bool?) {
         #if YOSHINA_TRACE
-            let app = client.bundleIdentifier() ?? "?"
-            if skipped.contains(app.lowercased()) {
-                Trace.log("probe app=\(app) skipped")
+            let app = reading.app.isEmpty ? "?" : reading.app
+            let head = "left-text when=\(when) app=\(app)"
+            guard let selected = reading.selected else {
+                Trace.log("\(head) skipped")
                 return
             }
-            if slow.contains(app) || asked[app, default: 0] >= askLimit { return }
-            asked[app, default: 0] += 1
-
-            var times: [Double] = []
-            // `call` を実行して、かかった時間を覚える。
-            func timed<T>(_ call: () -> T) -> T {
-                let started = DispatchTime.now().uptimeNanoseconds
-                let value = call()
-                times.append(Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9)
-                return value
-            }
-            func text(_ range: NSRange) -> String {
-                range.location == NSNotFound ? "NSNotFound,\(range.length)" : "\(range.location),\(range.length)"
-            }
-
-            let length = timed { client.length() }
-            let selected = timed { client.selectedRange() }
-            let marked = timed { client.markedRange() }
-            var attributed: String?
-            var string: String?
-            var actual = NSRange(location: NSNotFound, length: 0)
-            if selected.location != NSNotFound, selected.location > 0, selected.location < Int.max / 2 {
-                let count = min(selected.location, leftLength)
-                let left = NSRange(location: selected.location - count, length: count)
-                attributed = timed { client.attributedSubstring(from: left)?.string }
-                string = timed { client.string(from: left, actualRange: &actual) }
-            }
-
-            let own = committed[app, default: ""]
-            // 入力先が返した文字の末尾と、yoshina が確定した文字の末尾が、何文字一致するか。
-            func matched(_ left: String?) -> String {
-                guard let left else { return "nil" }
-                let same = zip(left.reversed(), own.reversed()).prefix { $0 == $1 }.count
-                return "\(same)/\(own.count)"
-            }
-            func count(_ left: String?) -> String { left.map { "\($0.count)" } ?? "nil" }
-
-            let left = attributed ?? string ?? ""
+            let left = reading.left ?? ""
             let scalars = Array(left.unicodeScalars)
-            let newline = scalars.contains(where: isBreak) ? 1 : 0
             let found = marks.compactMap { name, mark -> String? in
                 let count = scalars.filter { $0 == mark }.count
                 return count > 0 ? "\(name):\(count)" : nil
@@ -138,30 +106,25 @@ enum Probe {
             // 最後の改行より後ろの文字の数と、末尾に続く空白と改行の数。
             let tail = scalars.lastIndex(where: isBreak).map { "\(scalars.count - 1 - $0)" } ?? "-"
             let blank = scalars.reversed().prefix { isBreak($0) || isBlank($0) }.count
+            // 入力先が返した文字の末尾と、yoshina が確定した文字の末尾が、何文字一致するか。
+            let own = Array(committed[app, default: ""].unicodeScalars)
+            let same = sameTail(scalars[...], own[...])
             // 改行を消してつないだ文字で比べる。yoshina は、入力先に渡した改行を、確定した文字に入れない。
             let leftJoined = joined(left)
-            let ownScalars = Array(own.unicodeScalars)
-            let joinedSame = sameTail(leftJoined[...], ownScalars[...])
+            let joinedSame = sameTail(leftJoined[...], own[...])
             // yoshina が確定した文字の途中までと比べる。mouse で cursor を左に動かした後に、動かした先の文字を返すかが分かる。
             var inner = (same: 0, fromEnd: 0)
-            for end in stride(from: ownScalars.count, through: 1, by: -1) {
-                let same = sameTail(leftJoined[...], ownScalars[..<end])
-                if same > inner.same { inner = (same, ownScalars.count - end) }
+            for end in stride(from: own.count, through: 1, by: -1) {
+                let same = sameTail(leftJoined[...], own[..<end])
+                if same > inner.same { inner = (same, own.count - end) }
             }
-
-            let ms = times.map { String(format: "%.2f", $0 * 1000) }.joined(separator: ",")
+            let ms = reading.seconds.map { String(format: "%.2f", $0 * 1000) }.joined(separator: ",")
             Trace.log(
-                "probe when=\(when) app=\(app) length=\(length == NSNotFound ? "NSNotFound" : "\(length)")"
-                    + " selected=\(text(selected)) marked=\(text(marked))"
-                    + " attributed=\(count(attributed)) string=\(count(string)) actual=\(text(actual))"
-                    + " newline=\(newline) marks=\(found.isEmpty ? "-" : found.joined(separator: ","))"
-                    + " tail=\(tail) blank=\(blank)"
-                    + " match=\(matched(attributed)),\(matched(string))"
-                    + " joined=\(joinedSame)/\(ownScalars.count) inner=\(inner.same)@\(inner.fromEnd) ms=\(ms)")
-            if let slowest = times.max(), slowest > slowSeconds {
-                slow.insert(app)
-                Trace.log("probe app=\(app) slow")
-            }
+                "\(head) selected=\(text(selected)) read=\(reading.left.map { "\($0.count)" } ?? "nil")"
+                    + " used=\(used.map { $0 ? "1" : "0" } ?? "-")"
+                    + " marks=\(found.isEmpty ? "-" : found.joined(separator: ",")) tail=\(tail) blank=\(blank)"
+                    + " match=\(same)/\(own.count) joined=\(joinedSame)/\(own.count)"
+                    + " inner=\(inner.same)@\(inner.fromEnd) ms=\(ms)")
         #endif
     }
 }

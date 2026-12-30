@@ -37,6 +37,7 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 - source は `macos/` にある。build は、`swiftc` を直接呼び、`yoshina-ffi` の static library を link する。Xcode を使わずに、Command Line Tools だけで build するためである
 - bundle は、ad-hoc 署名する。署名用の証明書は使わない
 - 候補の一覧と予測の候補は、yoshina が自分で作る 1 つの window に描く。window は、変換の本体が返した候補と説明と、選ばれている候補の位置を描くだけで、key と mouse の操作を受け取らない
+- 候補の window には、画面の共有と録画から外す設定（`NSWindow` の `sharingType` の `.none`）を、window を作るときに付ける。macOS の録画は、設定を付けた window を写さない。設定を守らない方法で画面を写す app には、候補が映る。window を表示した後に設定を変えると、macOS の window に伝わらないことがあるので、候補の種類で設定を切り替えない
 - 変換中の文字は、選ばれている文節も、細い下線で入力先に渡す。選ばれている文節は、下線を別の区切りにして、cursor を右端に置いて示す。太い下線を付けると、macOS が、その範囲を入力先の選択の範囲にする。Chromium で作った app は、選択の範囲を選択の色で塗るので、暗い配色の画面で、選ばれている文節が読めなくなる
 - bundle の ID は `io.github.suecharo.inputmethod.yoshina` である。ID を変えると、ユーザーは入力ソースを足し直すことになる
 

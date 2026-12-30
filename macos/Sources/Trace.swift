@@ -4,9 +4,9 @@ import Foundation
 ///
 /// `YOSHINA_TRACE` を付けて build したときだけ、`~/Library/Logs/yoshina-trace.log` に書く。
 /// 書くのは、macOS が入力先の object を作ったときと消したとき、入力先を有効にしたときと無効にしたとき、
-/// 前面の app が変わったときと、入力先の app が cursor の左の文字を返すかを測った値（`Probe`）と、
-/// 入力先の app から読んだ文字を直前の文に使ったかと、key ごとの、入力先が返す選択の範囲と、
-/// yoshina が入力先に渡した文字の数である。
+/// 前面の app が変わったときと、入力先の app から読んだ cursor の左の文字を測った値と、
+/// 読んだ文字を直前の文に使ったか（`Probe`）と、key ごとの、入力先が返す選択の範囲と、
+/// yoshina が入力先に渡した文字の数と、候補の一覧の window の共有の設定である。
 /// 打った key、読み、表記、入力先が返した文字は書かない。
 enum Trace {
     #if YOSHINA_TRACE

@@ -60,6 +60,47 @@ const MARK_READINGS: [(char, &str); 2] = [('%', "ぱーせんと"), ('％', "ぱ
 /// model が、かなの代わりに出すことがある句読点。
 const PUNCTUATION: &str = "、。，．？！?!,.・…‥";
 
+/// 半角の数字と、その数字から始まる数の、読みの先頭。
+///
+/// 右が漢字の数字を、読みの中の同じ並びに当てる。右の漢字が、数字の分の読みも取る当て方と区別するためである。
+const DIGIT_READINGS: [(char, &[&str]); 10] = [
+    ('0', &["ぜろ", "れい", "まる"]),
+    (
+        '1',
+        &[
+            "いち",
+            "いっ",
+            "ひと",
+            "じゅう",
+            "じゅっ",
+            "じっ",
+            "とお",
+            "ひゃく",
+            "ひゃっ",
+            "せん",
+            "つい",
+        ],
+    ),
+    ('2', &["に", "ふた", "ふつ", "はつ", "はた"]),
+    ('3', &["さん", "みっ"]),
+    ('4', &["よん", "よっ", "よ", "し"]),
+    ('5', &["ご", "いつ"]),
+    ('6', &["ろく", "ろっ", "むっ", "むい"]),
+    ('7', &["なな", "しち", "なの"]),
+    ('8', &["はち", "はっ", "やっ", "よう"]),
+    ('9', &["きゅう", "く", "ここの"]),
+];
+/// 数字を、その数字の読みに当てる cost。読みと合わない数字を当てる cost より小さい。
+const DIGIT_COST: u32 = 2;
+
+/// 半角の数字の、読みの先頭。
+fn digit_readings(c: char) -> &'static [&'static str] {
+    DIGIT_READINGS
+        .iter()
+        .find(|&&(digit, _)| digit == c)
+        .map_or(&[], |&(_, readings)| readings)
+}
+
 /// 読みが決まっている記号の、読み。
 fn mark_reading(c: char) -> Option<&'static str> {
     MARK_READINGS
@@ -262,6 +303,27 @@ fn align(reading: &[char], surface: &[char], kinds: &[Kind]) -> Option<Vec<usize
                     if (cost, tie) < best[cell] {
                         best[cell] = (cost, tie);
                         from[cell] = at;
+                    }
+                }
+            }
+            // 右が漢字の数字は、その数字の読みで始まる所に、小さい cost で当てる。数える語の左の数字である。
+            // 右が漢字でない数字（「企画2」）は、助詞を数字にした表記のことが多いので、当てない。
+            let counted = surface[index].is_ascii_digit()
+                && surface[index..]
+                    .iter()
+                    .zip(&kinds[index..])
+                    .find(|&(c, _)| !c.is_ascii_digit())
+                    .is_some_and(|(_, &kind)| kind == Kind::Kanji);
+            if counted {
+                for name in digit_readings(surface[index]) {
+                    let end = at + name.chars().count();
+                    if end <= length && reads(&reading[at..end], name) {
+                        let cell = (index + 1) * width + end;
+                        let value = (cost + DIGIT_COST, tie);
+                        if value < best[cell] {
+                            best[cell] = value;
+                            from[cell] = at;
+                        }
                     }
                 }
             }
@@ -608,6 +670,39 @@ mod tests {
         ] {
             assert!(!adds_digits(reading, surface), "{reading} {surface}");
         }
+    }
+
+    #[test]
+    fn made_digits_digit_read_in_one_kana_left_of_a_kanji_read_in_one_kana_is_found() {
+        // 漢字が、数字の分の読みも取る当て方（「時」が「にじ」）を選ばない。
+        for (reading, surface) in [
+            ("にじかん", "2時間"),
+            ("ごじに", "5時に"),
+            ("くじから", "9時から"),
+            ("にじはん", "2時半"),
+            ("ごこ", "5個"),
+            ("よじまで", "4時まで"),
+            ("にじ", "2次"),
+        ] {
+            assert_eq!(
+                made_digits(reading, surface),
+                one(0, 1),
+                "{reading} {surface}"
+            );
+            assert!(!adds_digits(reading, surface), "{reading} {surface}");
+        }
+        assert_eq!(made_digits("ごごにじに", "午後2時に"), one(6, 7));
+        assert_eq!(made_digits("じゅうにじ", "12時"), one(0, 2));
+    }
+
+    #[test]
+    fn adds_digits_digit_that_does_not_read_as_the_reading_is_added() {
+        // 数字の読みが、読みの中の位置に無い。
+        assert!(adds_digits("かい", "1回"));
+        assert!(adds_digits("じかん", "2時間"));
+        // 右が漢字でない数字は、数える語の左の数字ではない。助詞の「に」を数字にした表記である。
+        assert!(adds_digits("きかくに", "企画2"));
+        assert!(adds_digits("ふろに", "風呂2"));
     }
 
     #[test]
