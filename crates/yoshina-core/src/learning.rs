@@ -141,6 +141,33 @@ pub struct Confirmed<'a> {
     pub learnable: bool,
 }
 
+/// 確定のときの直前の文。
+///
+/// 入力先の app から読んだ文字を model に渡したときは、2 つの文字が違う。
+/// 入力先の文字には、yoshina で打っていない文字が入るので、確定の記録には `committed` だけを書く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preceding<'a> {
+    /// 変換のときに model に渡した文字。
+    pub model: &'a str,
+    /// yoshina が確定した表記を、確定した順につないだ文字。
+    pub committed: &'a str,
+}
+
+impl<'a> From<&'a str> for Preceding<'a> {
+    fn from(text: &'a str) -> Self {
+        Preceding {
+            model: text,
+            committed: text,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for Preceding<'a> {
+    fn from(text: &'a String) -> Self {
+        Preceding::from(text.as_str())
+    }
+}
+
 /// 読みごとに覚える、1 つの出来事。
 #[derive(Debug, Clone, PartialEq)]
 struct ReadingEvent {
@@ -602,7 +629,13 @@ impl Learning {
     ///
     /// `context` は、確定する前の直前の文である。`model` を渡すと、ユーザーが新しく選んだ表記の、確率の差を計算する。
     /// `model` が無いときは、新しく選んだ表記を、同じ読みの文節の表記として覚えない。
-    pub fn commit(&mut self, model: Option<&mut dyn Model>, context: &str, segments: &[Confirmed]) {
+    pub fn commit<'a>(
+        &mut self,
+        model: Option<&mut dyn Model>,
+        context: impl Into<Preceding<'a>>,
+        segments: &[Confirmed],
+    ) {
+        let context = context.into();
         self.settle();
         let reading: String = segments.iter().map(|one| one.reading).collect();
         let length: usize = segments
@@ -643,7 +676,7 @@ impl Learning {
             let replaced: Vec<String> = chosen.iter().map(|&index| whole(Some(index))).collect();
             let mut surfaces = vec![base.as_str()];
             surfaces.extend(replaced.iter().map(String::as_str));
-            if let Ok(scores) = model.log_probs(context, &reading, &surfaces)
+            if let Ok(scores) = model.log_probs(context.model, &reading, &surfaces)
                 && scores.len() == surfaces.len()
             {
                 for (&index, score) in chosen.iter().zip(&scores[1..]) {
@@ -691,7 +724,8 @@ impl Learning {
                     confirmed: one.confirmed,
                 })
                 .collect();
-            let _ = store.append_record(self.now, self.saved_context(context), &record);
+            self.mark_read(store, context);
+            let _ = store.append_record(self.now, self.saved_context(context.committed), &record);
         }
         // 確定した全体も、予測の候補に使う。文節が 1 つのときは、文節の組と同じである。
         if segments.len() > 1 && segments.iter().all(|one| one.learnable) {
@@ -798,7 +832,13 @@ impl Learning {
     }
 
     /// ユーザーが変換せずに確定した文字を、確定の記録に足す。
-    pub fn commit_plain(&mut self, context: &str, reading: &str, committed: &str) {
+    pub fn commit_plain<'a>(
+        &mut self,
+        context: impl Into<Preceding<'a>>,
+        reading: &str,
+        committed: &str,
+    ) {
+        let context = context.into();
         self.settle();
         if committed.is_empty() {
             return;
@@ -814,7 +854,8 @@ impl Learning {
                 shown: "",
                 confirmed: committed,
             }];
-            let _ = store.append_record(self.now, self.saved_context(context), &record);
+            self.mark_read(store, context);
+            let _ = store.append_record(self.now, self.saved_context(context.committed), &record);
         }
         let length = committed.chars().count();
         self.clean_tail = (self.clean_tail + length).min(CONTEXT_CHARS);
@@ -830,12 +871,19 @@ impl Learning {
     /// ユーザーが予測の候補を選んで確定した表記を、確定の記録に足す。
     ///
     /// `typed` は、候補を選んだときに表示していた読みである。学習が変換で表示する表記は、変えない。
-    pub fn commit_prediction(&mut self, context: &str, typed: &str, prediction: &Prediction) {
+    pub fn commit_prediction<'a>(
+        &mut self,
+        context: impl Into<Preceding<'a>>,
+        typed: &str,
+        prediction: &Prediction,
+    ) {
+        let context = context.into();
         self.settle();
         if let Some(store) = &self.store {
+            self.mark_read(store, context);
             let _ = store.append_predicted(
                 self.now,
-                self.saved_context(context),
+                self.saved_context(context.committed),
                 typed,
                 &prediction.reading,
                 &prediction.surface,
@@ -861,6 +909,15 @@ impl Learning {
     /// `head` は、打った読みのうち、末尾の、ひらがなになる前の英字より左の部分である。`letters` は、その英字である。
     pub fn predict(&self, head: &str, letters: &str) -> Vec<Prediction> {
         self.predictions.candidates(self.now, head, letters)
+    }
+
+    /// model に渡した直前の文が、確定の記録に書く文字と違うときに、確定の行の前に、印の行を足す。
+    ///
+    /// 確定の記録から変換を再現するときに、model に渡した文字が記録に無い確定を、見分けられるようにするためである。
+    fn mark_read(&self, store: &Store, context: Preceding) {
+        if context.model != context.committed {
+            let _ = store.append_read(self.now, context.model.chars().count());
+        }
     }
 
     /// 直前の文のうち、確定の記録に書いてよい、末尾の部分。
@@ -1891,6 +1948,50 @@ mod tests {
             )
         );
         assert!(!record.contains("090"));
+    }
+
+    #[test]
+    fn text_read_from_the_app_is_not_recorded() {
+        // model に渡した直前の文が、入力先の app から読んだ文字のときは、確定した表記をつないだ文字だけを記録に書く。
+        // 入力先の文字には、yoshina で打っていない文字が入る。
+        let dir = TempDir::new();
+        let mut learning = Learning::open(&dir.0, NOW);
+        learning.commit_plain("", "です", "です");
+        let read = |model: &'static str, committed: &'static str| Preceding { model, committed };
+        learning.commit_plain(read("貼り付けた文です", "です"), "よろしく", "よろしく");
+        learning.commit(
+            None,
+            read("ほかの人が書いた文", "ですよろしく"),
+            &[Confirmed {
+                reading: "きのう",
+                model: "昨日",
+                shown: "昨日",
+                confirmed: "昨日",
+                considered: &[],
+                learnable: true,
+            }],
+        );
+        let prediction = Prediction {
+            reading: "よろしく".to_owned(),
+            surface: "よろしく".to_owned(),
+        };
+        learning.commit_prediction(read("0312345678", "ですよろしく昨日"), "よろ", &prediction);
+        // 2 つの文字が同じときは、印の行を足さない。
+        learning.commit_plain(read("よろしく", "よろしく"), "です", "です");
+        let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+        assert_eq!(
+            record,
+            format!(
+                "C\t{NOW}\t\tです\t\t\tです\n\
+                 L\t{NOW}\t8\nC\t{NOW}\tです\tよろしく\t\t\tよろしく\n\
+                 L\t{NOW}\t9\nC\t{NOW}\tですよろしく\tきのう\t昨日\t昨日\t昨日\n\
+                 L\t{NOW}\t10\nP\t{NOW}\tですよろしく昨日\tよろ\tよろしく\tよろしく\n\
+                 C\t{NOW}\tよろしく\tです\t\t\tです\n"
+            )
+        );
+        for unsaved in ["貼り付けた", "ほかの人", "0312345678"] {
+            assert!(!record.contains(unsaved), "{unsaved}");
+        }
     }
 
     #[test]

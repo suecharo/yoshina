@@ -1,5 +1,6 @@
 //! 入力先 1 つぶんの入力の状態と、key の動き。
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::candidate::{Candidate, candidate_list, push_typed_reading};
@@ -8,7 +9,7 @@ use crate::convert::{CANDIDATE_COUNT, convert};
 use crate::date::Date;
 use crate::english::add_english;
 use crate::key::{Key, KeyEvent};
-use crate::learning::{Confirmed, Considered, Learning, Shown};
+use crate::learning::{Confirmed, Considered, Learning, Preceding, Shown};
 use crate::model::{Model, context_tail};
 use crate::prediction::Prediction;
 use crate::segment::{Segment, segments};
@@ -23,7 +24,7 @@ pub struct Response {
     pub commit: String,
     /// 下線付きで表示する文字。入力中は読みで、変換中は表記で、予測の候補を選んでいる間は、選ばれている候補の表記である。
     pub preedit: String,
-    /// `preedit` の中の cursor の位置。先頭から数えた文字の数である。
+    /// `preedit` の中の cursor の位置。先頭から数えた文字の数である。変換中は、選ばれている文節の右端である。
     pub cursor: usize,
     /// `preedit` の中の、選ばれている文節の範囲。先頭から数えた文字の数である。入力中は `None` である。
     /// 予測の候補を選んでいる間は、`preedit` の全体である。
@@ -237,13 +238,76 @@ impl Input {
     }
 }
 
-/// 直前の文。確定した表記を、確定した順につないだものの、末尾の部分である。
+/// 入力先の app が、yoshina が確定した表記を返したかを確かめるときに比べる、表記の末尾の文字の数の上限。
+const CHECKED_CHARS: usize = 20;
+/// 入力先の app が返したかを確かめる表記の、文字の数の下限。1 文字は、別の位置の文字と偶然に一致する。
+const CHECKED_CHARS_MIN: usize = 2;
+
+/// 行を分ける文字か。
+fn is_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// 空白か。
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{a0}' | '\u{3000}')
+}
+
+/// `text` から、改行と、改行の隣の空白を消す。
+///
+/// model の語彙に改行が無いので、改行を残すと、直前の文の効きが悪くなる。
+/// 消してつなぐと、確定した表記をつないだ文字と同じ形になる。
+fn joined(text: &str) -> String {
+    let mut joined = String::with_capacity(text.len());
+    let mut after_break = false;
+    for c in text.chars() {
+        if is_break(c) {
+            joined.truncate(joined.trim_end_matches(is_blank).len());
+            after_break = true;
+        } else if !(after_break && is_blank(c)) {
+            after_break = false;
+            joined.push(c);
+        }
+    }
+    joined
+}
+
+/// 末尾の `count` 文字。
+fn last_chars(text: &str, count: usize) -> &str {
+    match text.char_indices().rev().nth(count.saturating_sub(1)) {
+        Some((at, _)) if count > 0 => &text[at..],
+        _ => text,
+    }
+}
+
+/// 入力先の app ごとに覚えること。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct App {
+    /// この app で、yoshina が最後に確定した表記の、末尾の部分。
+    last: String,
+    /// yoshina が確定した表記を、cursor の左の文字として返したことがあるか。
+    reliable: bool,
+}
+
+/// 直前の文。入力先の cursor の左にある文字で、変換のときに model に渡す。
+///
+/// yoshina が確定した表記を、確定した順につないだ文字と、入力先の app から読んだ文字の、2 つを持つ。
+/// 入力先の app から読んだ文字があるときは、読んだ文字を model に渡す。
 ///
 /// 入力の状態（`Session`）の外に持ち、key と一緒に渡す。
 /// 呼ぶ側が入力の状態を作り直しても、直前の文が残るようにするためである。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Context {
-    text: String,
+    /// yoshina が確定した表記を、確定した順につないだ文字の、末尾の部分。
+    committed: String,
+    /// 入力先の app から読んだ、cursor の左の文字。改行は消してある。使わないときは `None` である。
+    left: Option<String>,
+    /// 最後に cursor の左の文字を聞いた、入力先の app。
+    app: String,
+    apps: HashMap<String, App>,
 }
 
 impl Context {
@@ -252,35 +316,95 @@ impl Context {
     }
 
     /// model に渡す文字。
+    ///
+    /// 入力先の app から読んだ文字は、末尾の空白を除く。model の語彙に半角の空白が無いので、
+    /// 末尾に空白があると、直前の文の効きが悪くなる。
     pub fn as_str(&self) -> &str {
-        &self.text
+        match &self.left {
+            Some(left) => left.trim_end_matches(is_blank),
+            None => &self.committed,
+        }
     }
 
-    /// 直前の文を空にする。前面の app が変わったときに呼ぶ。
+    /// 確定のときに学習に渡す、model に渡した文字と、確定した表記をつないだ文字。
+    fn preceding(&self) -> Preceding<'_> {
+        Preceding {
+            model: self.as_str(),
+            committed: &self.committed,
+        }
+    }
+
+    /// 確定した表記をつないだ文字を空にする。前面の app が変わったときに呼ぶ。
     ///
     /// 別の app で作業した後に打つ文は、前に打った文の続きとは限らないためである。
     pub fn clear(&mut self) {
-        self.text.clear();
+        self.committed.clear();
+        self.left = None;
+        self.app.clear();
+    }
+
+    /// 入力先の app `app` から読んだ、cursor の左の文字を受け取る。入力を始める key を処理する前に呼ぶ。
+    ///
+    /// `left` は、入力先の app が返した文字である。返さなかったときは `None` である。
+    /// 受け取った文字を直前の文に使うかを返す。使わないときは、確定した表記をつないだ文字が直前の文になる。
+    ///
+    /// 使うのは、入力先の app が、yoshina が最後に確定した表記を、cursor の左の文字として返したことがあるときである。
+    /// cursor の位置を誤って返す app の文字を、直前の文にしないためである。
+    pub fn read(&mut self, app: &str, left: Option<&str>) -> bool {
+        self.app = app.to_owned();
+        self.left = None;
+        let Some(text) = left.map(joined) else {
+            return false;
+        };
+        let shown = text.trim_end_matches(is_blank);
+        if shown.is_empty() || app.is_empty() {
+            return false;
+        }
+        let entry = self.apps.entry(app.to_owned()).or_default();
+        let last = entry.last.trim_end_matches(is_blank);
+        if last.chars().count() >= CHECKED_CHARS_MIN && shown.ends_with(last) {
+            entry.reliable = true;
+        }
+        if entry.reliable {
+            // 末尾の空白は、続けて確定した表記を足すときのために残す。
+            let blanks = &text[shown.len()..];
+            self.left = Some(format!("{}{blanks}", context_tail(shown)));
+        }
+        entry.reliable
     }
 
     /// 確定した文字を、後ろに足す。
     fn push(&mut self, text: &str) {
-        self.text.push_str(text);
-        self.text = context_tail(&self.text).to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.committed.push_str(text);
+        self.committed = context_tail(&self.committed).to_owned();
+        // 続けて次の読みを打ち始めるときは、入力先に聞かないので、読んだ文字の後ろにも足す。
+        if let Some(left) = &mut self.left {
+            left.push_str(text);
+            *left = context_tail(left).to_owned();
+        }
+        if !self.app.is_empty() {
+            let entry = self.apps.entry(self.app.clone()).or_default();
+            entry.last = last_chars(text, CHECKED_CHARS).to_owned();
+        }
     }
 
-    /// 入力先の app に渡す key に合わせて、直前の文を変える。
+    /// 入力先の app に渡す key に合わせて、確定した表記をつないだ文字を変える。
     ///
-    /// 入力先の cursor の左にある文字が、直前の文と合わなくなる key では、直前の文を空にする。
+    /// 入力先の cursor の左にある文字が、つないだ文字と合わなくなる key では、空にする。
+    /// 入力先の app から読んだ文字は、どの key でも使うのをやめる。次に入力を始めるときに、読み直す。
     fn passed_to_app(&mut self, event: KeyEvent) {
+        self.left = None;
         let modifiers = event.modifiers;
         let modified = modifiers.control || modifiers.option || modifiers.command;
         match event.key {
             Key::Backspace if !modified => {
-                self.text.pop();
+                self.committed.pop();
             }
             Key::Enter | Key::Space if !modified => {}
-            _ => self.text.clear(),
+            _ => self.committed.clear(),
         }
     }
 }
@@ -308,6 +432,18 @@ impl Session {
     /// 今日の日付を設定する。変換の本体は時計を読まないので、呼ぶ側が、key を渡す前に設定する。
     pub fn set_today(&mut self, today: Option<Date>) {
         self.today = today;
+    }
+
+    /// `event` が、入力を始める key かを返す。入力中の文字が無いときの、読みになる文字の key である。
+    ///
+    /// 呼ぶ側は、入力を始める key を処理する前に、入力先の app に cursor の左の文字を聞いて、`Context::read` に渡す。
+    /// 入力中の文字があるときは、入力先の app が返す cursor の位置が、app ごとに違うので、聞かない。
+    pub fn starts_input(&self, event: KeyEvent) -> bool {
+        self.conversion.is_none()
+            && self.chosen.is_none()
+            && self.composition.is_empty()
+            && !event.modifiers.command
+            && matches!(Input::read(event), Input::Char(_))
     }
 
     /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` に、読みと直前の文を渡す。
@@ -595,7 +731,7 @@ impl Session {
     ) -> String {
         let surface = match self.conversion.take() {
             Some(conversion) => {
-                learning.commit(model, context.as_str(), &conversion.confirmed());
+                learning.commit(model, context.preceding(), &conversion.confirmed());
                 conversion.surface()
             }
             None => String::new(),
@@ -608,7 +744,7 @@ impl Session {
     /// 読みを、変換せずに確定して、読みを空にする。確定した文字を返す。
     fn commit_reading(&mut self, context: &mut Context, learning: &mut Learning) -> String {
         let commit = self.composition.committed();
-        learning.commit_plain(context.as_str(), &self.composition.reading(), &commit);
+        learning.commit_plain(context.preceding(), &self.composition.reading(), &commit);
         self.composition.clear();
         context.push(&commit);
         commit
@@ -620,7 +756,7 @@ impl Session {
         let Some(prediction) = chosen.and_then(|index| self.predictions.get(index).cloned()) else {
             return String::new();
         };
-        learning.commit_prediction(context.as_str(), &self.composition.text(), &prediction);
+        learning.commit_prediction(context.preceding(), &self.composition.text(), &prediction);
         self.composition.clear();
         self.predictions.clear();
         context.push(&prediction.surface);
@@ -653,7 +789,8 @@ impl Session {
                 Response {
                     handled,
                     commit,
-                    cursor: surface.chars().count(),
+                    // 選ばれている文節は、cursor の位置で示す。
+                    cursor: end,
                     preedit: surface,
                     selected: Some(start..end),
                     candidates: if conversion.listing {
@@ -823,14 +960,14 @@ mod tests {
         segmented(&[surface], 0)
     }
 
-    /// 変換中の表示。`parts` が文節の表記で、`focus` の位置の文節が選ばれている。cursor は末尾にある。
+    /// 変換中の表示。`parts` が文節の表記で、`focus` の位置の文節が選ばれている。cursor は、選ばれている文節の右端にある。
     fn segmented(parts: &[&str], focus: usize) -> Response {
         let surface = parts.concat();
         let start: usize = parts[..focus].iter().map(|part| part.chars().count()).sum();
         let end = start + parts[focus].chars().count();
         Response {
             selected: Some(start..end),
-            ..shown(&surface, surface.chars().count())
+            ..shown(&surface, end)
         }
     }
 
@@ -2474,6 +2611,224 @@ mod tests {
         assert_eq!(context_seen(&mut session, "ka"), "キ");
     }
 
+    /// 入力先の app `app` で、「かき」を確定した状態。
+    fn committed_in(app: &str) -> Typing {
+        let mut session = Typing::new();
+        session.context.read(app, None);
+        type_keys(&mut session, "kaki");
+        assert_eq!(press(&mut session, Key::Enter).commit, "かき");
+        session
+    }
+
+    /// 入力先の app `app` が、「かき」を cursor の左の文字として返したことがある状態。
+    fn reliable(app: &str) -> Typing {
+        let mut session = committed_in(app);
+        session.context.read(app, Some("かき"));
+        session
+    }
+
+    #[test]
+    fn left_text_is_not_used_before_the_app_returns_the_committed_text() {
+        let mut session = Typing::new();
+        session.context.read("app", Some("時刻が"));
+        assert_eq!(context_seen(&mut session, "ka"), "");
+
+        // 確定した表記と違う文字を返した app の文字は、使わない。
+        let mut session = committed_in("app");
+        session.context.read("app", Some("時刻が"));
+        assert_eq!(context_seen(&mut session, "ka"), "かき");
+    }
+
+    #[test]
+    fn left_text_is_used_after_the_app_returned_the_last_committed_text() {
+        let mut session = committed_in("app");
+        session.context.read("app", Some("前の文かき"));
+        assert_eq!(context_seen(&mut session, "ka"), "前の文かき");
+
+        // cursor を動かした後は、動かした先の文字を使う。
+        session.context.read("app", Some("時刻が"));
+        assert_eq!(context_seen(&mut session, "ka"), "時刻が");
+    }
+
+    #[test]
+    fn left_text_is_used_after_the_front_app_changed() {
+        let mut session = committed_in("app");
+        // 別の app に移って戻った後の、最初の入力である。
+        session.context.clear();
+        session.context.read("app", Some("かき"));
+        assert_eq!(context_seen(&mut session, "ka"), "かき");
+
+        let mut session = reliable("app");
+        session.context.clear();
+        session.context.read("app", Some("変換の"));
+        assert_eq!(context_seen(&mut session, "ka"), "変換の");
+    }
+
+    #[test]
+    fn left_text_is_checked_for_each_app() {
+        let mut session = reliable("app");
+        session.context.read("other", Some("時刻が"));
+        assert_eq!(context_seen(&mut session, "ka"), "かき");
+        // 確かめた app の文字は、ほかの app に移った後も使う。
+        session.context.read("app", Some("時刻が"));
+        assert_eq!(context_seen(&mut session, "ka"), "時刻が");
+    }
+
+    #[test]
+    fn left_text_is_checked_against_two_or_more_characters() {
+        let mut session = Typing::new();
+        session.context.read("app", None);
+        type_keys(&mut session, "ki");
+        assert_eq!(press(&mut session, Key::Enter).commit, "き");
+        session.context.read("app", Some("前の文き"));
+        assert_eq!(context_seen(&mut session, "ka"), "き");
+    }
+
+    #[test]
+    fn left_text_is_checked_without_the_blanks_and_line_breaks_after_the_committed_text() {
+        for left in ["かき ", "かき\n", "かき　\r\n  ", "前の文\nかき\t"] {
+            let mut session = committed_in("app");
+            session.context.read("app", Some(left));
+            session.context.read("app", Some("時刻が"));
+            assert_eq!(context_seen(&mut session, "ka"), "時刻が", "{left:?}");
+        }
+    }
+
+    #[test]
+    fn left_text_missing_or_blank_falls_back_to_the_committed_text() {
+        for left in [None, Some(""), Some(" "), Some("\n"), Some(" \r\n\t　")] {
+            let mut session = reliable("app");
+            session.context.read("app", left);
+            assert_eq!(context_seen(&mut session, "ka"), "かき", "{left:?}");
+        }
+    }
+
+    #[test]
+    fn left_text_loses_line_breaks_and_the_blanks_next_to_them() {
+        let cases = [
+            ("電話を\n", "電話を"),
+            ("電話を\n今すぐ", "電話を今すぐ"),
+            ("電話を  \n\t　今すぐ", "電話を今すぐ"),
+            ("電話を\r\n今すぐ", "電話を今すぐ"),
+            (
+                "電話を\u{2028}今\u{2029}す\u{85}ぐ\u{b}\u{c}",
+                "電話を今すぐ",
+            ),
+            ("\n\n電話を\n\n\n今すぐ\n\n", "電話を今すぐ"),
+            // 行の中の空白は残る。末尾の空白は除く。
+            ("USB の", "USB の"),
+            ("USB ", "USB"),
+            ("USB\t　 ", "USB"),
+            ("  USB", "  USB"),
+        ];
+        for (left, expected) in cases {
+            let mut session = reliable("app");
+            session.context.read("app", Some(left));
+            assert_eq!(context_seen(&mut session, "ka"), expected, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn left_text_keeps_only_the_last_characters() {
+        let mut session = reliable("app");
+        let left = format!("{}\n{}", "前".repeat(30), "後".repeat(CONTEXT_CHARS - 1));
+        session.context.read("app", Some(&left));
+        let expected = format!("前{}", "後".repeat(CONTEXT_CHARS - 1));
+        assert_eq!(context_seen(&mut session, "ka"), expected);
+    }
+
+    #[test]
+    fn left_text_is_followed_by_the_text_committed_while_typing_goes_on() {
+        // 変換中に次の文字を打つと、入力先に聞かずに、次の読みが始まる。
+        let mut session = reliable("app");
+        session.context.read("app", Some("時刻が "));
+        let mut model = words(&[("せいかくに", "正確に")]);
+        type_keys(&mut session, "seikakuni");
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(press(&mut session, Key::Char('a')).commit, "正確に");
+        press(&mut session, Key::Escape);
+        assert_eq!(context_seen(&mut session, "ka"), "時刻が 正確に");
+    }
+
+    #[test]
+    fn left_text_is_dropped_when_a_key_is_passed_to_the_app() {
+        // 入力先に渡した key の後は、cursor の左の文字が変わっている。次に聞くまでは、確定した表記をつないだ文字を使う。
+        let mut session = reliable("app");
+        session.context.read("app", Some("時刻が"));
+        press(&mut session, Key::Backspace);
+        assert_eq!(context_seen(&mut session, "ka"), "か");
+
+        let mut session = reliable("app");
+        session.context.read("app", Some("時刻が"));
+        press(&mut session, Key::Space);
+        assert_eq!(context_seen(&mut session, "ka"), "かき");
+
+        let mut session = reliable("app");
+        session.context.read("app", Some("時刻が"));
+        press(&mut session, Key::Left);
+        assert_eq!(context_seen(&mut session, "ka"), "");
+    }
+
+    #[test]
+    fn left_text_does_not_change_the_committed_text() {
+        // 入力先から読んだ文字を使った後に、文字を返さない欄に移る。
+        let mut session = reliable("app");
+        session.context.read("app", Some("時刻が"));
+        type_keys(&mut session, "ki");
+        assert_eq!(press(&mut session, Key::Enter).commit, "き");
+        session.context.read("app", None);
+        assert_eq!(context_seen(&mut session, "ka"), "かきき");
+    }
+
+    #[test]
+    fn starts_input_is_true_only_for_a_character_that_starts_a_reading() {
+        let plain = |key| KeyEvent::plain(key);
+        let session = Typing::new();
+        assert!(session.session.starts_input(plain(Key::Char('k'))));
+        assert!(session.session.starts_input(plain(Key::Char('1'))));
+        assert!(
+            session
+                .session
+                .starts_input(with(Key::Char('K'), |m| m.shift = true))
+        );
+        // 入力先の app に渡す key では、聞かない。
+        for key in SPECIAL_KEYS {
+            assert!(!session.session.starts_input(plain(key)), "{key:?}");
+        }
+        assert!(
+            !session
+                .session
+                .starts_input(with(Key::Char('v'), |m| m.command = true))
+        );
+        assert!(
+            !session
+                .session
+                .starts_input(with(Key::Char('a'), |m| m.control = true))
+        );
+
+        // 入力中と変換中は、聞かない。入力中の文字があると、入力先が返す位置が app ごとに違う。
+        let mut session = typed("ka");
+        assert!(!session.session.starts_input(plain(Key::Char('k'))));
+        press(&mut session, Key::Space);
+        assert!(!session.session.starts_input(plain(Key::Char('k'))));
+        press(&mut session, Key::Enter);
+        assert!(session.session.starts_input(plain(Key::Char('k'))));
+    }
+
+    #[test]
+    fn starts_input_is_false_while_a_prediction_is_chosen() {
+        let mut session = Typing::new();
+        type_keys(&mut session, "arigatou");
+        press(&mut session, Key::Enter);
+        type_keys(&mut session, "ari");
+        assert!(press(&mut session, Key::Tab).candidate.is_some());
+        assert!(
+            !session
+                .session
+                .starts_input(KeyEvent::plain(Key::Char('k')))
+        );
+    }
+
     #[test]
     fn context_stays_when_the_session_is_made_again() {
         // 入力ソースを切り替えて戻すと、入力の状態は作り直される。直前の文は残る。
@@ -2529,10 +2884,10 @@ mod tests {
                 let length = response.preedit.chars().count();
                 prop_assert!(response.cursor <= length);
                 if let Some(selected) = &response.selected {
-                    // 変換中は、文節が 1 つ選ばれていて、cursor は末尾にある。
+                    // 変換中は、文節が 1 つ選ばれていて、cursor は、選ばれている文節の右端にある。
                     prop_assert!(selected.start < selected.end);
                     prop_assert!(selected.end <= length);
-                    prop_assert_eq!(response.cursor, length);
+                    prop_assert_eq!(response.cursor, selected.end);
                 }
                 match response.candidate {
                     // 選ばれている候補が無いのは、候補の一覧を表示していないときと、入力中に予測の候補を表示しているときである。
@@ -2616,6 +2971,23 @@ mod tests {
                 // 直前の文は、確定した文字の中に、同じ順番で並んでいる。
                 let mut rest = committed.chars();
                 prop_assert!(context.chars().all(|c| rest.any(|d| d == c)));
+            }
+        }
+
+        #[test]
+        fn any_left_text_passes_only_the_last_characters_without_line_breaks_at_the_end(
+            lefts in proptest::collection::vec(proptest::option::of("[あ-お a\\n\\r\\t　]{0,60}"), 1..12),
+            keys in "(ka|si|su|te|no|a|i){1,4}",
+        ) {
+            let mut session = reliable("app");
+            for left in &lefts {
+                session.context.read("app", left.as_deref());
+                let context = context_seen(&mut session, &keys);
+                prop_assert!(context.chars().count() <= CONTEXT_CHARS);
+                prop_assert!(!context.contains(['\n', '\r']));
+                prop_assert!(!context.ends_with([' ', '\t', '　']));
+                type_keys(&mut session, &keys);
+                press(&mut session, Key::Enter);
             }
         }
 

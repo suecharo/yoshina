@@ -158,6 +158,13 @@ impl Store {
         self.append(&record_name(time), &format!("X\t{time}\t{count}"))
     }
 
+    /// 確定の記録に、次の行の確定で、入力先の app から読んだ `count` 文字を、直前の文として model に渡したことを足す。
+    ///
+    /// 読んだ文字は書かない。yoshina で打っていない文字が入るためである。
+    pub fn append_read(&self, time: u64, count: usize) -> std::io::Result<()> {
+        self.append(&record_name(time), &format!("L\t{time}\t{count}"))
+    }
+
     /// 確定の記録に、ユーザーが予測の候補を選んで確定したことを足す。
     ///
     /// `typed` は、候補を選んだときに表示していた読みである。`reading` と `surface` は、選んだ候補の読みと表記である。

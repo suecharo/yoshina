@@ -11,6 +11,7 @@
 typedef struct YoshinaModel YoshinaModel;
 
 // 直前の文と、学習で覚えた内容と、予測の候補に使う組。process に 1 つ作る。
+// 直前の文は、yoshina が確定した表記をつないだ文字と、入力先の app から読んだ cursor の左の文字から作る。
 // macOS は、入力ソースが切り替わるたびに、入力先の入力の状態を作り直させる。
 // 直前の文と、学習で覚えた内容は、入力の状態を作り直しても残るように、入力の状態の外に持つ。
 typedef struct YoshinaContext YoshinaContext;
@@ -29,7 +30,7 @@ typedef struct {
     const char *commit;
     // 下線付きで表示する文字。入力中は読みで、変換中は表記で、予測の候補を選んでいる間は、選ばれている候補の表記である。
     const char *preedit;
-    // preedit の中の cursor の位置。UTF-16 の単位で数える。
+    // preedit の中の cursor の位置。UTF-16 の単位で数える。変換中は、選ばれている文節の右端である。
     uint32_t cursor;
     // preedit の中の、選ばれている文節の先頭の位置と長さ。UTF-16 の単位で数える。
     // 選ばれている文節が無いときは、長さが 0 である。
@@ -62,12 +63,24 @@ YoshinaContext *yoshina_context_new(void);
 // file は消さない。
 void yoshina_context_free(YoshinaContext *context);
 
-// 直前の文を空にする。前面の app が変わった後に、次の key を渡す前に呼ぶ。
+// 直前の文のうち、確定した表記をつないだ文字を空にする。前面の app が変わった後に、次の key を渡す前に呼ぶ。
 void yoshina_context_clear(YoshinaContext *context);
+
+// 入力先の app から読んだ、cursor の左の文字を渡す。入力を始める key を yoshina_session_handle_key に渡す前に呼ぶ。
+// app は、入力先の app の bundle ID である。left は、入力先の app が返した文字（UTF-8）である。
+// 入力先の app に聞かなかったときと、入力先の app が返さなかったときは、left に NULL を渡す。
+// 渡した文字を、直前の文に使うかを返す。使わないときは、確定した表記をつないだ文字が、直前の文になる。
+bool yoshina_context_set_left_text(YoshinaContext *context, const char *app, const char *left);
 
 YoshinaSession *yoshina_session_new(void);
 
 void yoshina_session_free(YoshinaSession *session);
+
+// key が、入力を始める key かを返す。入力中の文字が無いときの、読みになる文字の key である。
+// 真のときは、yoshina_session_handle_key を呼ぶ前に、入力先の app に cursor の左の文字を聞いて、
+// yoshina_context_set_left_text を呼ぶ。key_code、text、modifiers は、yoshina_session_handle_key と同じである。
+bool yoshina_session_starts_input(
+    const YoshinaSession *session, uint16_t key_code, const char *text, uint32_t modifiers);
 
 // key を 1 つ処理する。変換するときと、候補を作るときに、model を使う。
 // model が NULL のときは、読みをそのまま表記にする。同じ model を、2 つの thread から同時に渡さない。

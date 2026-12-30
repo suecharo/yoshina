@@ -69,7 +69,7 @@ pub struct YoshinaResponse {
     pub update_preedit: bool,
     pub commit: *const c_char,
     pub preedit: *const c_char,
-    /// `preedit` の中の cursor の位置。UTF-16 の単位で数える。
+    /// `preedit` の中の cursor の位置。UTF-16 の単位で数える。変換中は、選ばれている文節の右端である。
     pub cursor: u32,
     /// `preedit` の中の、選ばれている文節の先頭の位置と長さ。UTF-16 の単位で数える。
     /// 選ばれている文節が無いときは、長さが 0 である。
@@ -270,7 +270,7 @@ pub unsafe extern "C" fn yoshina_context_free(context: *mut YoshinaContext) {
     }
 }
 
-/// 直前の文を空にする。
+/// 直前の文のうち、確定した表記をつないだ文字を空にする。前面の app が変わった後に、次の key を渡す前に呼ぶ。
 ///
 /// # Safety
 ///
@@ -282,6 +282,36 @@ pub unsafe extern "C" fn yoshina_context_clear(context: *mut YoshinaContext) {
         // 前面の app が変わった後の backspace は、確定した文字を消すとは限らない。
         context.learning.settle();
     }
+}
+
+/// 入力先の app から読んだ、cursor の左の文字を渡す。入力を始める key を `yoshina_session_handle_key` に渡す前に呼ぶ。
+///
+/// `app` は、入力先の app の bundle ID である。`left` は、入力先の app が返した文字である。
+/// 入力先の app に聞かなかったときと、入力先の app が返さなかったときは、`left` に NULL を渡す。
+/// 渡した文字を、直前の文に使うかを返す。使わないときは、確定した表記をつないだ文字が、直前の文になる。
+///
+/// # Safety
+///
+/// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
+/// `app` と `left` は、NULL か、NUL で終わる文字列である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_context_set_left_text(
+    context: *mut YoshinaContext,
+    app: *const c_char,
+    left: *const c_char,
+) -> bool {
+    let Some(context) = (unsafe { context.as_mut() }) else {
+        return false;
+    };
+    // UTF-8 でない文字は、返さなかったときと同じに扱う。
+    let text = |pointer: *const c_char| {
+        if pointer.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(pointer) }.to_str().ok()
+        }
+    };
+    context.context.read(text(app).unwrap_or(""), text(left))
 }
 
 /// 入力の状態を作る。`yoshina_session_free` で消す。
@@ -300,6 +330,35 @@ pub unsafe extern "C" fn yoshina_session_free(session: *mut YoshinaSession) {
     if !session.is_null() {
         drop(unsafe { Box::from_raw(session) });
     }
+}
+
+/// key が、入力を始める key かを返す。入力中の文字が無いときの、読みになる文字の key である。
+///
+/// 真のときは、`yoshina_session_handle_key` を呼ぶ前に、入力先の app に cursor の左の文字を聞いて、
+/// `yoshina_context_set_left_text` を呼ぶ。
+///
+/// # Safety
+///
+/// `session` は、NULL か、`yoshina_session_new` が返して、まだ消していない値である。
+/// `text` は、NULL か、NUL で終わる文字列である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_session_starts_input(
+    session: *const YoshinaSession,
+    key_code: u16,
+    text: *const c_char,
+    modifiers: u32,
+) -> bool {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return false;
+    };
+    let text = if text.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
+    };
+    session
+        .session
+        .starts_input(key_event(key_code, text, modifiers))
 }
 
 /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` を使う。
@@ -566,6 +625,22 @@ mod tests {
         fn clear_context(&self) {
             unsafe { yoshina_context_clear(self.context) };
         }
+
+        /// key が、入力を始める key かを返す。
+        fn starts_input(&self, key_code: u16, text: &str, modifiers: u32) -> bool {
+            let text = CString::new(text).unwrap();
+            unsafe {
+                yoshina_session_starts_input(self.session(), key_code, text.as_ptr(), modifiers)
+            }
+        }
+
+        /// 入力先の app `app` から読んだ、cursor の左の文字を渡す。変換の本体が、渡した文字を直前の文に使うかを返す。
+        fn set_left_text(&self, app: &str, left: Option<&str>) -> bool {
+            let app = CString::new(app).unwrap();
+            let left = left.map(|left| CString::new(left).unwrap());
+            let left = left.as_ref().map_or(std::ptr::null(), |left| left.as_ptr());
+            unsafe { yoshina_context_set_left_text(self.context, app.as_ptr(), left) }
+        }
     }
 
     impl Drop for Handle {
@@ -622,14 +697,14 @@ mod tests {
         segmented(&[surface], 0)
     }
 
-    /// 変換中の表示。`parts` が文節の表記で、`focus` の位置の文節が選ばれている。cursor は末尾にある。
+    /// 変換中の表示。`parts` が文節の表記で、`focus` の位置の文節が選ばれている。cursor は、選ばれている文節の右端にある。
     fn segmented(parts: &[&str], focus: usize) -> Seen {
         let units = |text: &str| text.encode_utf16().count() as u32;
         let surface = parts.concat();
         let start: u32 = parts[..focus].iter().map(|part| units(part)).sum();
         Seen {
             selected: (start, units(parts[focus])),
-            ..shown(&surface, units(&surface))
+            ..shown(&surface, start + units(parts[focus]))
         }
     }
 
@@ -809,6 +884,81 @@ mod tests {
     }
 
     #[test]
+    fn starts_input_is_true_for_the_character_key_that_starts_a_reading() {
+        let handle = Handle::new();
+        assert!(handle.starts_input(KEY_LETTER, "k", 0));
+        assert!(handle.starts_input(KEY_LETTER, "K", FLAG_SHIFT));
+        assert!(!handle.starts_input(KEY_LETTER, "v", FLAG_COMMAND));
+        assert!(!handle.starts_input(KEY_RETURN, "\r", 0));
+        assert!(!handle.starts_input(KEY_SPACE, " ", 0));
+        assert!(!handle.starts_input(KEY_DELETE, "\u{7f}", 0));
+        assert!(!handle.starts_input(KEY_LEFT_ARROW, "\u{f702}", 0));
+
+        handle.type_keys("ka");
+        assert!(!handle.starts_input(KEY_LETTER, "k", 0));
+        handle.key(KEY_RETURN, "\r", 0);
+        assert!(handle.starts_input(KEY_LETTER, "k", 0));
+
+        let no_session = std::ptr::null();
+        assert!(!unsafe { yoshina_session_starts_input(no_session, KEY_LETTER, c"k".as_ptr(), 0) });
+        let no_text = std::ptr::null();
+        assert!(!unsafe { yoshina_session_starts_input(handle.session(), KEY_LETTER, no_text, 0) });
+    }
+
+    #[test]
+    fn set_left_text_null_and_invalid_text_are_not_used() {
+        let handle = Handle::new();
+        handle.set_left_text("app", None);
+        handle.type_keys("kaki");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("かき"));
+        let app = c"app".as_ptr();
+        let left = c"かき".as_ptr();
+        assert!(!unsafe { yoshina_context_set_left_text(std::ptr::null_mut(), app, left) });
+        assert!(!unsafe { yoshina_context_set_left_text(handle.context, std::ptr::null(), left) });
+        assert!(!handle.set_left_text("app", None));
+        // UTF-8 でない文字は、入力先の app が返さなかったときと同じに扱う。
+        let invalid = [0xff_u8 as c_char, 0];
+        assert!(!unsafe { yoshina_context_set_left_text(handle.context, app, invalid.as_ptr()) });
+        assert!(handle.set_left_text("app", Some("かき")));
+    }
+
+    #[test]
+    fn model_uses_the_text_left_of_the_cursor_as_the_context() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        let cancel = || {
+            handle.key(KEY_ESCAPE, "\u{1b}", 0);
+            handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        };
+        assert!(!handle.set_left_text("app", None));
+        handle.convert(&model, "henkannno");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("変換の"));
+
+        // 前面の app が変わると、確定した表記をつないだ文字は空になる。入力先の app が文字を返さないときは、直前の文が無い。
+        handle.clear_context();
+        assert!(!handle.set_left_text("app", None));
+        assert_eq!(handle.convert(&model, "taishou"), converted("大正"));
+        cancel();
+
+        // 入力先の app が、確定した「変換の」を cursor の左の文字として返すと、返した文字が直前の文になる。
+        assert!(handle.set_left_text("app", Some("変換の")));
+        assert_eq!(handle.convert(&model, "taishou"), converted("対象"));
+        cancel();
+
+        // cursor を動かした後と、「ABC」で打った後は、yoshina が確定していない文字が、直前の文になる。
+        assert!(handle.set_left_text("app", Some("時刻が\n")));
+        assert_eq!(handle.convert(&model, "seikaku"), converted("正確"));
+        cancel();
+        assert!(handle.set_left_text("app", Some("USB ")));
+        assert_eq!(handle.convert(&model, "kikaku"), converted("規格"));
+        cancel();
+
+        // 確定した文字を返したことが無い app の文字は、使わない。
+        assert!(!handle.set_left_text("other", Some("USB ")));
+        assert_eq!(handle.convert(&model, "kikaku"), converted("企画"));
+    }
+
+    #[test]
     fn sessions_do_not_share_the_reading() {
         let first = Handle::new();
         let second = Handle::new();
@@ -840,6 +990,8 @@ mod tests {
             "yoshina_context_clear",
             "yoshina_session_handle_key",
             "yoshina_session_commit",
+            "yoshina_session_starts_input",
+            "yoshina_context_set_left_text",
         ] {
             assert!(header.contains(&format!("{name}(")), "{name} の宣言が無い");
         }
