@@ -3661,6 +3661,31 @@ mod tests {
     }
 
     #[test]
+    fn reading_committed_with_a_letter_that_did_not_become_kana_is_not_predicted() {
+        // 母音を打ち損ねたまま、enter で確定した。
+        let mut session = typed("arigatougozaimas");
+        assert_eq!(
+            press(&mut session, Key::Enter),
+            committed("ありがとうございまｓ")
+        );
+        assert_eq!(type_keys(&mut session, "ari"), shown("あり", 2));
+        press(&mut session, Key::Escape);
+        // space で変換して確定したときも、覚えない。
+        let mut model = words(&[]);
+        convert_keys(&mut session, &mut model, "arigatougozaimas", 1);
+        press(&mut session, Key::Enter);
+        assert_eq!(type_keys(&mut session, "ari"), shown("あり", 2));
+        press(&mut session, Key::Escape);
+        // 打ち直した読みは、覚える。
+        type_keys(&mut session, "arigatougozaimasu");
+        press(&mut session, Key::Enter);
+        assert_eq!(
+            type_keys(&mut session, "ari"),
+            predicting("あり", 2, &["ありがとうございます"])
+        );
+    }
+
+    #[test]
     fn chosen_prediction_is_recorded_with_the_typed_reading() {
         let dir = crate::store::testing::TempDir::new();
         let mut session = Typing {

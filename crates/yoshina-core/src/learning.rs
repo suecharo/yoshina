@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::english;
 use crate::kana::has_kana;
 use crate::model::{CONTEXT_CHARS, Model};
-use crate::prediction::{Prediction, Predictions};
+use crate::prediction::{Prediction, Predictions, has_unfinished_letters};
 use crate::segment::Segment;
 use crate::store::{RecordSegment, Store};
 
@@ -730,7 +730,12 @@ impl Learning {
         // 確定した全体も、予測の候補に使う。文節が 1 つのときは、文節の組と同じである。
         if segments.len() > 1 && segments.iter().all(|one| one.learnable) {
             let surface: String = segments.iter().map(|one| one.confirmed).collect();
-            pairs.push((length, reading, surface));
+            pairs.push((length, reading.clone(), surface));
+        }
+        // 母音を打ち損ねた読みの確定は、文節の組も、予測の候補に使わない。
+        // 英字の左の文節は、語の途中で切れている（「ありがとうございまs」の「ありがとうございま」）。
+        if has_unfinished_letters(&reading) {
+            pairs.clear();
         }
         self.clean_tail = (self.clean_tail + length).min(CONTEXT_CHARS);
         self.pending = Some(Pending {

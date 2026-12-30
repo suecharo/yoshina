@@ -82,16 +82,35 @@ fn value(count: u32, last: u64, now: u64) -> f64 {
     10.0 / (1.0 + days as f64) + f64::from(count).ln_1p()
 }
 
+/// 読みに、ひらがなにならなかった英字が残っているか。母音を打ち損ねた読みである（「ありがとうございまs」）。
+///
+/// 変換の本体が受け取る読みは、ひらがなにならなかった英字が半角である。
+/// shift を押しながら打った英字の並びは、大文字で始まるので、小文字で始まる英字の並びを探す。
+/// 数字のすぐ右の英字の並びは、単位なので、数えない（「5kg」）。
+pub(crate) fn has_unfinished_letters(reading: &str) -> bool {
+    let mut previous = None;
+    for c in reading.chars() {
+        let starts_run = !previous.is_some_and(|p: char| p.is_ascii_alphanumeric());
+        if (c.is_ascii_lowercase() && starts_run) || matches!(c, 'ａ'..='ｚ' | 'Ａ'..='Ｚ') {
+            return true;
+        }
+        previous = Some(c);
+    }
+    false
+}
+
 /// 組の key を作る。覚えない組は `None` を返す。
 ///
-/// かなが無い読みと、短い読みの組は、覚えない。表記は、両端の空白を除く。
+/// かなが無い読み、短い読み、ひらがなにならなかった英字が残っている読みの組は、覚えない。表記は、両端の空白を除く。
 /// 英語の候補が、隣の文節との間の空白を、文節の表記の端に持つためである。
 fn key(reading: &str, surface: &str) -> Option<String> {
     let reading = field(reading);
     let surface = field(surface);
     let surface = surface.trim_matches(' ');
-    let remembered =
-        has_kana(&reading) && reading.chars().count() >= MIN_READING && !surface.is_empty();
+    let remembered = has_kana(&reading)
+        && reading.chars().count() >= MIN_READING
+        && !has_unfinished_letters(&reading)
+        && !surface.is_empty();
     remembered.then(|| format!("{reading}\t{surface}"))
 }
 
@@ -503,6 +522,39 @@ mod tests {
     }
 
     #[test]
+    fn readings_with_letters_that_did_not_become_kana_are_not_remembered() {
+        let predictions = remembered(&[
+            // 母音を打ち損ねて、enter で確定した文字。読みは、英字が半角で、表記は、英字が全角である。
+            ("ありがとうございまs", "ありがとうございまｓ"),
+            // space で変換して確定した文字。
+            ("ありがとうございまs", "ありがとうございまs"),
+            ("ありgとう", "ありgとう"),
+            ("kあいぎ", "k会議"),
+            ("すごいw", "すごいw"),
+            // 読みの英字が全角のまま渡された組。
+            ("ありがとうございまｓ", "ありがとうございまｓ"),
+        ]);
+        assert_eq!(predictions.pairs.len(), 0);
+        assert_eq!(surfaces(&predictions, "あり", ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn readings_with_letters_typed_with_shift_or_right_of_digits_are_remembered() {
+        let predictions = remembered(&[
+            // shift を押しながら打った英字の並びは、大文字で始まる。
+            ("Slackでおくる", "Slackで送る"),
+            ("Wi-Fiのせってい", "Wi-Fiの設定"),
+            ("あたらしいPCをかう", "新しいPCを買う"),
+            // 数字のすぐ右の英字は、単位である。
+            ("5kgのこめ", "5kgの米"),
+            ("100kmはしる", "100km走る"),
+        ]);
+        assert_eq!(predictions.pairs.len(), 5);
+        assert_eq!(surfaces(&predictions, "5", "k"), ["5kgの米"]);
+        assert_eq!(surfaces(&predictions, "Slack", ""), ["Slackで送る"]);
+    }
+
+    #[test]
     fn surfaces_are_remembered_without_the_spaces_at_both_ends() {
         let mut predictions = Predictions::new();
         predictions.add(NOW, &[("こみっと", " commit"), ("こみっと", "commit ")]);
@@ -714,7 +766,16 @@ mod tests {
                 let time = NOW - ago;
                 predictions.add(time, &[(reading.as_str(), surface.as_str())]);
                 let surface = surface.trim_matches(' ');
-                if has_kana(reading) && reading.chars().count() >= MIN_READING && !surface.is_empty() {
+                // 「k」は、数字か「k」のすぐ右に無いときに、ひらがなにならなかった英字である。
+                let unfinished = reading
+                    .chars()
+                    .zip(std::iter::once(' ').chain(reading.chars()))
+                    .any(|(c, previous)| c == 'k' && !matches!(previous, '5' | 'k'));
+                if has_kana(reading)
+                    && reading.chars().count() >= MIN_READING
+                    && !unfinished
+                    && !surface.is_empty()
+                {
                     let pair = expected.entry((reading.clone(), surface.to_owned())).or_insert((0, 0));
                     pair.0 += 1;
                     pair.1 = pair.1.max(time);
