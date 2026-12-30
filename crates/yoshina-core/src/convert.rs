@@ -2,6 +2,7 @@
 
 use crate::kana::to_katakana;
 use crate::model::{Model, ModelError};
+use crate::segment::drop_added_marks;
 
 /// 候補の一覧に並べる、変換で表示した表記と model が作った候補の数の上限。
 pub const CANDIDATE_COUNT: usize = 8;
@@ -12,10 +13,11 @@ const BREAKS: [char; 4] = ['、', '。', '？', '！'];
 /// 読みを表記に変換する。
 ///
 /// 読みの中の数字、記号、英字は、表記の中でも同じ文字で、同じ順番に並ぶ。
+/// model が足した、読みに無い記号は、表記に入らない。
 /// model が error か空の表記を返した所は、読みをそのまま表記にする。
 pub fn convert(model: &mut dyn Model, context: &str, reading: &str) -> String {
     // 最初に、読みの全体を渡す。model が、数字、記号、英字の隣の語を、隣の文字と一緒に見て選べる。
-    let whole = convert_long(model, context, reading);
+    let whole = clean(reading, convert_long(model, context, reading));
     if keeps_typed(reading, &whole) {
         return whole;
     }
@@ -28,7 +30,7 @@ pub fn convert(model: &mut dyn Model, context: &str, reading: &str) -> String {
             continue;
         }
         let left = format!("{context}{surface}");
-        let converted = convert_long(model, &left, part);
+        let converted = clean(part, convert_long(model, &left, part));
         // model が作った数字が、読みの中の数字とつながると、別の数になる。
         let joins_left = ends_with_digit(&surface) && starts_with_digit(&converted);
         let joins_right = ends_with_digit(&converted)
@@ -49,6 +51,7 @@ pub fn convert(model: &mut dyn Model, context: &str, reading: &str) -> String {
 /// 先頭は `first` である。変換で最初に表示した表記を渡す。続けて、model の候補を、確率の高い順に並べる。
 /// `first` と model の候補は、合わせて `count` 個までである。最後に、ひらがなの表記とカタカナの表記を並べる。
 /// 同じ表記は、先に出たほうだけを並べる。読みの中の数字、記号、英字が同じ順番で並んでいない候補は、並べない。
+/// model が足した、読みに無い記号は、候補から消してから並べる。
 pub fn candidates(
     model: &mut dyn Model,
     context: &str,
@@ -70,6 +73,7 @@ pub fn candidates(
             if list.len() >= count {
                 break;
             }
+            let candidate = clean(reading, candidate);
             if keeps_typed(reading, &candidate) {
                 push_new(&mut list, &candidate);
             }
@@ -78,6 +82,16 @@ pub fn candidates(
     push_new(&mut list, reading);
     push_new(&mut list, &to_katakana(reading));
     list
+}
+
+/// model が足した、読みに無い記号を、表記から消す。読みに打った記号が消えるときは、消さない。
+fn clean(reading: &str, surface: String) -> String {
+    let cleaned = drop_added_marks(reading, &surface);
+    if keeps_typed(reading, &cleaned) {
+        cleaned
+    } else {
+        surface
+    }
 }
 
 /// `candidate` が空でなく、`list` にまだ無いときに、`list` の末尾に足す。
@@ -311,6 +325,40 @@ mod tests {
     }
 
     #[test]
+    fn convert_marks_the_model_added_are_removed() {
+        let mut model = Fake::new(|_, reading| {
+            Ok(match reading {
+                "げんきです" | "げんきです。" => "元気です。".to_owned(),
+                "にゅーよーくだう" => "ニューヨーク・ダウ".to_owned(),
+                "きのう" => "昨日!".to_owned(),
+                _ => reading.to_owned(),
+            })
+        });
+        assert_eq!(convert(&mut model, "", "げんきです"), "元気です");
+        assert_eq!(
+            convert(&mut model, "", "にゅーよーくだう"),
+            "ニューヨークダウ"
+        );
+        assert_eq!(convert(&mut model, "", "きのう"), "昨日");
+        // 読みに打った記号は残る。
+        assert_eq!(convert(&mut model, "", "げんきです。"), "元気です。");
+        assert_eq!(model.calls.len(), 4);
+    }
+
+    #[test]
+    fn convert_marks_the_model_added_to_a_separately_converted_part_are_removed() {
+        // 数字が入った読みには桁を落とした表記を返し、かなだけの読みには句点を足す model。
+        let mut model = Fake::new(|_, reading| {
+            Ok(if reading.contains('1') {
+                "1円です".to_owned()
+            } else {
+                format!("{}。", reading.replace("えんです", "円です"))
+            })
+        });
+        assert_eq!(convert(&mut model, "", "10えんです"), "10円です");
+    }
+
+    #[test]
     fn convert_reading_without_kana_is_not_passed_to_the_model() {
         let mut model = Fake::new(|_, _| Ok("別の文字".to_owned()));
         for reading in ["", "100", "API", "。", "＠", "A1,.-[]/?!~", "ｋ", "3。5"] {
@@ -440,6 +488,27 @@ mod tests {
         assert_eq!(
             candidates(&mut model, "", "100えん", "100円", 8),
             ["100円", "100縁", "100えん", "100エン"]
+        );
+    }
+
+    #[test]
+    fn candidates_marks_the_model_added_are_removed() {
+        let mut model = lister(&[
+            "新しい!",
+            "新しい",
+            "新らしい。",
+            "アタラシイ",
+            "新しい！？",
+        ]);
+        assert_eq!(
+            candidates(&mut model, "", "あたらしい", "新しい", 8),
+            ["新しい", "新らしい", "アタラシイ", "あたらしい"]
+        );
+        // 読みに打った記号は残る。
+        let mut model = lister(&["本当？", "本当?", "本当？。"]);
+        assert_eq!(
+            candidates(&mut model, "", "ほんとう？", "本当？", 8),
+            ["本当？", "ほんとう？", "ホントウ？"]
         );
     }
 
@@ -581,13 +650,17 @@ mod tests {
                 prop_assert!(!list[..index].contains(candidate));
                 prop_assert!(keeps_typed(&reading, candidate), "{reading} -> {candidate}");
             }
-            // model の候補は、model が返した順に並ぶ。
+            // model の候補は、読みに無い記号を消した表記が、model が返した順に並ぶ。
+            let cleaned: Vec<String> = listed
+                .iter()
+                .map(|&candidate| clean(&reading, candidate.to_owned()))
+                .collect();
             let from_model: Vec<&String> = list[1..]
                 .iter()
-                .filter(|candidate| listed.contains(&candidate.as_str()))
+                .filter(|candidate| cleaned.contains(candidate))
                 .collect();
-            let mut rest = listed.iter();
-            prop_assert!(from_model.iter().all(|candidate| rest.any(|one| one == candidate)));
+            let mut rest = cleaned.iter();
+            prop_assert!(from_model.iter().all(|candidate| rest.any(|one| one == *candidate)));
         }
 
         #[test]

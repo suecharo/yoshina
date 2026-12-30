@@ -78,9 +78,12 @@ target/release/yoshina convert きょうとではたらく
 target/release/yoshina convert --context 新しい画面に追加する きのう
 target/release/yoshina convert 1000000えんをはらう
 target/release/yoshina convert --candidates 8 きのう
+target/release/yoshina convert --segments あたらしいきかくのしりょう
 ```
 
 `--candidates` を付けると、候補の一覧も表示する。数は、変換の本体が model に作らせる候補の数である。
+
+`--segments` を付けると、文節ごとに、表記と読みを表示する。model を使わずに、読みと表記の組を文節に分けるときは、`yoshina segments` に標準入力で渡す。1 行が 1 件で、読みと表記を tab で区切る。
 
 `yoshina convert` は、Mac に入れた yoshina が space で変換するときと、同じ方法で変換する。
 

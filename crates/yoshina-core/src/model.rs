@@ -76,6 +76,8 @@ pub(crate) mod testing {
         reply: F,
         /// `candidates` が返す候補。`None` のときは、長さの error を返す。
         listed: Option<Vec<String>>,
+        /// 読みごとに決めた、`candidates` が返す候補。ここに無い読みには、`listed` を返す。
+        listed_for: Vec<(String, Vec<String>)>,
         /// `convert` が受け取った、直前の文と読みの組。
         pub(crate) calls: Vec<(String, String)>,
         /// `candidates` が受け取った、直前の文、読み、候補の数の組。
@@ -87,6 +89,7 @@ pub(crate) mod testing {
             Fake {
                 reply,
                 listed: Some(Vec::new()),
+                listed_for: Vec::new(),
                 calls: Vec::new(),
                 list_calls: Vec::new(),
             }
@@ -95,6 +98,13 @@ pub(crate) mod testing {
         /// `candidates` が返す候補を決める。
         pub(crate) fn listing(mut self, candidates: &[&str]) -> Self {
             self.listed = Some(candidates.iter().map(|&c| c.to_owned()).collect());
+            self
+        }
+
+        /// 読みが `reading` のときに `candidates` が返す候補を決める。
+        pub(crate) fn listing_for(mut self, reading: &str, candidates: &[&str]) -> Self {
+            let candidates = candidates.iter().map(|&c| c.to_owned()).collect();
+            self.listed_for.push((reading.to_owned(), candidates));
             self
         }
 
@@ -119,9 +129,12 @@ pub(crate) mod testing {
         ) -> Result<Vec<String>, ModelError> {
             self.list_calls
                 .push((context.to_owned(), reading.to_owned(), count));
-            match &self.listed {
-                Some(candidates) => Ok(candidates.iter().take(count).cloned().collect()),
-                None => Err(ModelError::TooLong),
+            let for_reading = self.listed_for.iter().find(|(key, _)| key == reading);
+            match (for_reading, &self.listed) {
+                (Some((_, candidates)), _) | (None, Some(candidates)) => {
+                    Ok(candidates.iter().take(count).cloned().collect())
+                }
+                (None, None) => Err(ModelError::TooLong),
             }
         }
     }

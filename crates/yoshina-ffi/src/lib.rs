@@ -266,6 +266,7 @@ mod tests {
     const KEY_DELETE: u16 = 0x33;
     const KEY_ESCAPE: u16 = 0x35;
     const KEY_LEFT_ARROW: u16 = 0x7B;
+    const KEY_RIGHT_ARROW: u16 = 0x7C;
     /// 文字を入れる key の keyCode。値は、文字の key なら何でもよい。
     const KEY_LETTER: u16 = 0x00;
     const KEY_TAB: u16 = 0x30;
@@ -418,12 +419,19 @@ mod tests {
         }
     }
 
-    /// 変換中の表示。表記の全体が選ばれていて、cursor は末尾にある。
+    /// 変換中の表示。表記の全体が 1 つの文節で、cursor は末尾にある。
     fn converted(surface: &str) -> Seen {
-        let length = surface.encode_utf16().count() as u32;
+        segmented(&[surface], 0)
+    }
+
+    /// 変換中の表示。`parts` が文節の表記で、`focus` の位置の文節が選ばれている。cursor は末尾にある。
+    fn segmented(parts: &[&str], focus: usize) -> Seen {
+        let units = |text: &str| text.encode_utf16().count() as u32;
+        let surface = parts.concat();
+        let start: u32 = parts[..focus].iter().map(|part| units(part)).sum();
         Seen {
-            selected: (0, length),
-            ..shown(surface, length)
+            selected: (start, units(parts[focus])),
+            ..shown(&surface, units(&surface))
         }
     }
 
@@ -732,7 +740,7 @@ mod tests {
         // model は「1000000えんをはらう」の桁を落とす。yoshina は、数字の桁を変えない。
         assert_eq!(
             Handle::new().convert(&model, "1000000ennwoharau"),
-            converted("1000000円を払う")
+            segmented(&["1000000円を", "払う"], 0)
         );
     }
 
@@ -744,7 +752,7 @@ mod tests {
         assert!(surface.ends_with("達成"), "{surface}");
         assert_eq!(
             Handle::new().convert(&model, "PCwokau"),
-            converted("PCを買う")
+            segmented(&["PCを", "買う"], 0)
         );
         let surface = Handle::new().convert(&model, "kank").preedit;
         assert!(surface.ends_with('ｋ'), "{surface}");
@@ -758,7 +766,7 @@ mod tests {
         let handle = Handle::new();
         assert_eq!(
             handle.convert(&model, "atarasiigamennnituikasuru"),
-            converted("新しい画面に追加する")
+            segmented(&["新しい", "画面に", "追加する"], 0)
         );
         assert_eq!(
             handle.key(KEY_RETURN, "\r", 0),
@@ -784,6 +792,73 @@ mod tests {
         assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("機能"));
         // 選んで確定した「機能」が、直前の文に入る。
         assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+    }
+
+    #[test]
+    fn model_lists_the_candidates_of_the_selected_segment() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        assert_eq!(
+            handle.convert(&model, "atarasiikikaku"),
+            segmented(&["新しい", "企画"], 0)
+        );
+        let key = |key_code, text, modifiers| handle.key_with(model.0, key_code, text, modifiers);
+        assert_eq!(
+            key(KEY_RIGHT_ARROW, "\u{f703}", 0),
+            segmented(&["新しい", "企画"], 1)
+        );
+        // 2 番目の文節の候補だけが並ぶ。先頭の文節は変わらない。
+        let second = key(KEY_SPACE, " ", 0);
+        assert_eq!(second.preedit, "新しい規格");
+        assert_eq!(second.selected, (3, 2));
+        assert_eq!(second.candidates[..2], ["企画", "規格"]);
+        assert_eq!(second.candidate, 1);
+        assert!(second.candidates.iter().all(|one| !one.contains('!')));
+        // 末尾の文節の右は、先頭の文節である。候補の一覧は消える。
+        assert_eq!(
+            key(KEY_RIGHT_ARROW, "\u{f703}", 0),
+            segmented(&["新しい", "規格"], 0)
+        );
+        assert_eq!(key(KEY_RETURN, "\r", 0), committed("新しい規格"));
+    }
+
+    #[test]
+    fn model_converts_again_when_a_segment_is_resized() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        assert_eq!(
+            handle.convert(&model, "kyouhaishaniiku"),
+            segmented(&["今日歯医者に", "行く"], 0)
+        );
+        let shorten = || handle.key_with(model.0, KEY_LEFT_ARROW, "\u{f702}", FLAG_SHIFT);
+        assert_eq!(shorten(), segmented(&["今日歯医者", "に", "行く"], 0));
+        shorten();
+        shorten();
+        assert_eq!(shorten(), segmented(&["今日は", "医者に", "行く"], 0));
+
+        let handle = Handle::new();
+        assert_eq!(
+            handle.convert(&model, "karitukusukide"),
+            segmented(&["狩り尽く", "好きで"], 0)
+        );
+        assert_eq!(
+            handle.key_with(model.0, KEY_RIGHT_ARROW, "\u{f703}", FLAG_SHIFT),
+            segmented(&["狩り尽くす", "気で"], 0)
+        );
+    }
+
+    #[test]
+    fn model_does_not_add_marks_that_were_not_typed() {
+        let model = LoadedModel::new();
+        // model は「元気です。」を返す。
+        assert_eq!(
+            Handle::new().convert(&model, "genkidesu"),
+            converted("元気です")
+        );
+        assert_eq!(
+            Handle::new().convert(&model, "genkidesu."),
+            converted("元気です。")
+        );
     }
 
     #[test]
@@ -827,10 +902,11 @@ mod tests {
                         Just(KEY_DELETE),
                         Just(KEY_ESCAPE),
                         Just(KEY_LEFT_ARROW),
+                        Just(KEY_RIGHT_ARROW),
                         any::<u16>(),
                     ],
                     prop_oneof![3 => "[!-~]", 1 => "[^\\x00]{0,3}"],
-                    prop_oneof![4 => Just(0u32), 1 => any::<u32>()],
+                    prop_oneof![4 => Just(0u32), 1 => Just(FLAG_SHIFT), 1 => any::<u32>()],
                 ),
                 0..60,
             )
@@ -847,7 +923,10 @@ mod tests {
                 if response.candidates.is_empty() {
                     prop_assert_eq!(response.candidate, 0);
                 } else {
-                    prop_assert_eq!(&response.candidates[response.candidate as usize], &response.preedit);
+                    // 選ばれている候補が、選ばれている文節に表示されている。
+                    let units: Vec<u16> = response.preedit.encode_utf16().collect();
+                    let shown = String::from_utf16_lossy(&units[start as usize..(start + selected) as usize]);
+                    prop_assert_eq!(&response.candidates[response.candidate as usize], &shown);
                 }
                 if !response.handled {
                     prop_assert!(!response.update_preedit);

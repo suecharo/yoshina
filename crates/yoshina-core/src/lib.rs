@@ -6,4 +6,5 @@ pub mod kana;
 pub mod key;
 pub mod model;
 pub mod romaji;
+pub mod segment;
 pub mod session;

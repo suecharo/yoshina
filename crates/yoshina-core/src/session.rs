@@ -6,6 +6,7 @@ use crate::composition::Composition;
 use crate::convert::{CANDIDATE_COUNT, candidates, convert};
 use crate::key::{Key, KeyEvent};
 use crate::model::{Model, context_tail};
+use crate::segment::segments;
 
 /// key を 1 つ処理した結果。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -26,21 +27,83 @@ pub struct Response {
     pub candidate: usize,
 }
 
-/// 変換中の表記と候補。
+/// 変換中の文節。
 #[derive(Debug, Clone)]
-struct Conversion {
+struct ConvertedSegment {
+    /// 文節の読み。
+    reading: String,
     /// 候補。先頭は、変換で最初に表示した表記である。候補の一覧を作る前は、先頭の 1 つだけを持つ。
     candidates: Vec<String>,
     /// 選ばれている候補の位置。
     selected: usize,
-    /// 候補の一覧を作って、表示しているか。
+    /// 候補の一覧を作ったか。
     listed: bool,
 }
 
-impl Conversion {
+impl ConvertedSegment {
+    fn new(reading: String, surface: String) -> Self {
+        ConvertedSegment {
+            reading,
+            candidates: vec![surface],
+            selected: 0,
+            listed: false,
+        }
+    }
+
     fn surface(&self) -> &str {
         &self.candidates[self.selected]
     }
+}
+
+/// 変換中の文節と、選ばれている文節。
+#[derive(Debug, Clone)]
+struct Conversion {
+    /// 文節。1 つ以上ある。
+    segments: Vec<ConvertedSegment>,
+    /// 選ばれている文節の位置。
+    focus: usize,
+    /// 候補の一覧を表示しているか。
+    listing: bool,
+}
+
+impl Conversion {
+    /// 読みと表記を文節に分けて、先頭の文節を選ぶ。
+    fn new(reading: &str, surface: &str) -> Self {
+        Conversion {
+            segments: converted_segments(reading, surface),
+            focus: 0,
+            listing: false,
+        }
+    }
+
+    /// 表示する表記。文節の表記をつないだものである。
+    fn surface(&self) -> String {
+        self.surface_before(self.segments.len())
+    }
+
+    /// `index` の文節より左にある表記。
+    fn surface_before(&self, index: usize) -> String {
+        self.segments[..index]
+            .iter()
+            .map(ConvertedSegment::surface)
+            .collect()
+    }
+
+    /// 隣の文節を選ぶ。末尾の文節の右は、先頭の文節である。先頭の文節の左は、末尾の文節である。
+    fn move_focus(&mut self, right: bool) {
+        let count = self.segments.len();
+        let step = if right { 1 } else { count - 1 };
+        self.focus = (self.focus + step) % count;
+        self.listing = false;
+    }
+}
+
+/// 読みと表記を、変換中の文節に分ける。
+fn converted_segments(reading: &str, surface: &str) -> Vec<ConvertedSegment> {
+    segments(reading, surface)
+        .into_iter()
+        .map(|segment| ConvertedSegment::new(segment.reading, segment.surface))
+        .collect()
 }
 
 /// 修飾 key と合わせて読んだ key。
@@ -54,6 +117,8 @@ enum Input {
     Backspace,
     Left,
     Right,
+    ShiftLeft,
+    ShiftRight,
     Up,
     Down,
     /// key の表に無い key。
@@ -61,13 +126,15 @@ enum Input {
 }
 
 impl Input {
-    /// 文字を入れる key と shift+space のほかは、修飾 key を押すと、表に無い key になる。
+    /// 文字を入れる key、shift+space、shift+左右の矢印のほかは、修飾 key を押すと、表に無い key になる。
     fn read(event: KeyEvent) -> Self {
         let modifiers = event.modifiers;
         let control_or_option = modifiers.control || modifiers.option;
         match event.key {
             Key::Char(c) if c.is_ascii_graphic() && !control_or_option => Input::Char(c),
             Key::Space if modifiers.shift && !control_or_option => Input::ShiftSpace,
+            Key::Left if modifiers.shift && !control_or_option => Input::ShiftLeft,
+            Key::Right if modifiers.shift && !control_or_option => Input::ShiftRight,
             _ if modifiers.shift || control_or_option => Input::Other,
             Key::Char(_) | Key::Other => Input::Other,
             Key::Space => Input::Space,
@@ -127,11 +194,8 @@ impl Session {
             Input::Char(c) => self.composition.insert(c),
             Input::Space => {
                 let reading = self.composition.committed();
-                self.conversion = Some(Conversion {
-                    candidates: vec![convert(model, &self.context, &reading)],
-                    selected: 0,
-                    listed: false,
-                });
+                let surface = convert(model, &self.context, &reading);
+                self.conversion = Some(Conversion::new(&reading, &surface));
             }
             Input::Enter => {
                 commit = self.composition.committed();
@@ -142,7 +206,12 @@ impl Session {
             Input::Backspace => self.composition.backspace(),
             Input::Left => self.composition.move_left(),
             Input::Right => self.composition.move_right(),
-            Input::ShiftSpace | Input::Up | Input::Down | Input::Other => {}
+            Input::ShiftSpace
+            | Input::ShiftLeft
+            | Input::ShiftRight
+            | Input::Up
+            | Input::Down
+            | Input::Other => {}
         }
         self.response(true, commit)
     }
@@ -159,35 +228,95 @@ impl Session {
             }
             Input::Space | Input::Down => self.select_candidate(model, true),
             Input::ShiftSpace | Input::Up => self.select_candidate(model, false),
-            Input::Left | Input::Right | Input::Other => {}
+            Input::Left | Input::Right => {
+                if let Some(conversion) = &mut self.conversion {
+                    conversion.move_focus(input == Input::Right);
+                }
+            }
+            Input::ShiftLeft | Input::ShiftRight => {
+                self.resize_segment(model, input == Input::ShiftRight);
+            }
+            Input::Other => {}
         }
         self.response(true, commit)
     }
 
-    /// 次の候補か、前の候補を選ぶ。候補の一覧は、最初に選ぶときに作る。
+    /// 選ばれている文節の、次の候補か、前の候補を選ぶ。候補の一覧は、その文節で最初に選ぶときに作る。
     ///
+    /// 候補は、左にある表記を直前の文の後ろに足して作る。
     /// 末尾の候補の次は、先頭の候補である。先頭の候補の前は、末尾の候補である。
     fn select_candidate(&mut self, model: &mut dyn Model, forward: bool) {
         let Some(conversion) = &mut self.conversion else {
             return;
         };
-        if !conversion.listed {
-            let reading = self.composition.committed();
-            let first = conversion.surface().to_owned();
-            conversion.candidates =
-                candidates(model, &self.context, &reading, &first, CANDIDATE_COUNT);
-            conversion.selected = 0;
-            conversion.listed = true;
+        let left = format!(
+            "{}{}",
+            self.context,
+            conversion.surface_before(conversion.focus)
+        );
+        let segment = &mut conversion.segments[conversion.focus];
+        if !segment.listed {
+            let first = segment.surface().to_owned();
+            segment.candidates =
+                candidates(model, &left, &segment.reading, &first, CANDIDATE_COUNT);
+            segment.selected = 0;
+            segment.listed = true;
         }
-        let count = conversion.candidates.len();
+        let count = segment.candidates.len();
         let step = if forward { 1 } else { count - 1 };
-        conversion.selected = (conversion.selected + step) % count;
+        segment.selected = (segment.selected + step) % count;
+        conversion.listing = true;
+    }
+
+    /// 選ばれている文節を、読みの 1 文字ぶん長くするか、短くする。
+    ///
+    /// 選ばれている文節と、右にある文節を変換し直す。左にある文節は変えない。
+    /// 読みが 1 文字の文節は短くならず、末尾の文節は長くならない。
+    fn resize_segment(&mut self, model: &mut dyn Model, longer: bool) {
+        let Some(conversion) = &mut self.conversion else {
+            return;
+        };
+        conversion.listing = false;
+        let focus = conversion.focus;
+        // 選ばれている文節から右の読み。
+        let rest: String = conversion.segments[focus..]
+            .iter()
+            .map(|segment| segment.reading.as_str())
+            .collect();
+        let current = conversion.segments[focus].reading.chars().count();
+        let length = if longer {
+            current + 1
+        } else {
+            current.saturating_sub(1)
+        };
+        if length == 0 || length > rest.chars().count() {
+            return;
+        }
+        let split = rest
+            .char_indices()
+            .nth(length)
+            .map_or(rest.len(), |(at, _)| at);
+        let (head, tail) = rest.split_at(split);
+        let left = format!("{}{}", self.context, conversion.surface_before(focus));
+        let head_surface = convert(model, &left, head);
+        // 長さを変えた文節は、1 つの文節のままにする。右に残った読みは、文節に分け直す。
+        let tail_segments = if tail.is_empty() {
+            Vec::new()
+        } else {
+            let tail_surface = convert(model, &format!("{left}{head_surface}"), tail);
+            converted_segments(tail, &tail_surface)
+        };
+        conversion.segments.truncate(focus);
+        conversion
+            .segments
+            .push(ConvertedSegment::new(head.to_owned(), head_surface));
+        conversion.segments.extend(tail_segments);
     }
 
     /// 変換中の表記を確定して、読みを空にする。確定した表記を返す。
     fn commit_conversion(&mut self) -> String {
         let surface = match self.conversion.take() {
-            Some(conversion) => conversion.surface().to_owned(),
+            Some(conversion) => conversion.surface(),
             None => String::new(),
         };
         self.composition.clear();
@@ -198,7 +327,7 @@ impl Session {
     /// 表示されている文字を確定して、直前の文を空にする。入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。
     pub fn commit(&mut self) -> Response {
         let commit = match self.conversion.take() {
-            Some(conversion) => conversion.surface().to_owned(),
+            Some(conversion) => conversion.surface(),
             None => self.composition.committed(),
         };
         self.composition.clear();
@@ -231,19 +360,25 @@ impl Session {
         match &self.conversion {
             Some(conversion) => {
                 let surface = conversion.surface();
-                let length = surface.chars().count();
+                let focused = &conversion.segments[conversion.focus];
+                let start = conversion.surface_before(conversion.focus).chars().count();
+                let end = start + focused.surface().chars().count();
                 Response {
                     handled,
                     commit,
-                    preedit: surface.to_owned(),
-                    cursor: length,
-                    selected: Some(0..length),
-                    candidates: if conversion.listed {
-                        conversion.candidates.clone()
+                    cursor: surface.chars().count(),
+                    preedit: surface,
+                    selected: Some(start..end),
+                    candidates: if conversion.listing {
+                        focused.candidates.clone()
                     } else {
                         Vec::new()
                     },
-                    candidate: conversion.selected,
+                    candidate: if conversion.listing {
+                        focused.selected
+                    } else {
+                        0
+                    },
                 }
             }
             None => Response {
@@ -338,12 +473,29 @@ mod tests {
         }
     }
 
-    /// 変換中の表示。表記の全体が選ばれていて、cursor は末尾にある。
+    /// 変換中の表示。表記の全体が 1 つの文節で、cursor は末尾にある。
     fn converted(surface: &str) -> Response {
-        let length = surface.chars().count();
+        segmented(&[surface], 0)
+    }
+
+    /// 変換中の表示。`parts` が文節の表記で、`focus` の位置の文節が選ばれている。cursor は末尾にある。
+    fn segmented(parts: &[&str], focus: usize) -> Response {
+        let surface = parts.concat();
+        let start: usize = parts[..focus].iter().map(|part| part.chars().count()).sum();
+        let end = start + parts[focus].chars().count();
         Response {
-            selected: Some(0..length),
-            ..shown(surface, length)
+            selected: Some(start..end),
+            ..shown(&surface, surface.chars().count())
+        }
+    }
+
+    /// 候補の一覧を表示している変換中の表示。`focus` の位置の文節の、`index` の位置の候補が選ばれている。
+    fn segmented_list(parts: &[&str], focus: usize, candidates: &[&str], index: usize) -> Response {
+        assert_eq!(parts[focus], candidates[index]);
+        Response {
+            candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            candidate: index,
+            ..segmented(parts, focus)
         }
     }
 
@@ -539,12 +691,12 @@ mod tests {
     }
 
     #[test]
-    fn space_converts_the_whole_reading() {
+    fn space_converts_the_whole_reading_and_selects_the_first_segment() {
         let mut session = typed("kyoutodehataraku");
         let mut model = words(&[("きょうと", "京都"), ("はたらく", "働く")]);
         assert_eq!(
             session.handle_key(KeyEvent::plain(Key::Space), &mut model),
-            converted("京都で働く")
+            segmented(&["京都で", "働く"], 0)
         );
         assert_eq!(
             model.calls,
@@ -566,7 +718,10 @@ mod tests {
     #[test]
     fn space_without_a_model_shows_the_reading_as_converted() {
         let mut session = typed("kyou100");
-        assert_eq!(press(&mut session, Key::Space), converted("きょう100"));
+        assert_eq!(
+            press(&mut session, Key::Space),
+            segmented(&["きょう", "100"], 0)
+        );
     }
 
     #[test]
@@ -683,7 +838,8 @@ mod tests {
                     "{event:?}"
                 );
             }
-            if key != Key::Space {
+            // shift+space は前の候補を選び、shift+左右の矢印は文節の長さを変える。
+            if !matches!(key, Key::Space | Key::Left | Key::Right) {
                 let event = with(key, |m| m.shift = true);
                 assert_eq!(
                     session.handle_key(event, &mut model),
@@ -862,9 +1018,381 @@ mod tests {
     fn keys_that_do_nothing_keep_the_listed_candidates() {
         let mut session = kinou();
         next(&mut session);
-        for key in [Key::Left, Key::Right, Key::Other] {
-            assert_eq!(press(&mut session, key), listed(&KINOU, 1), "{key:?}");
+        assert_eq!(press(&mut session, Key::Other), listed(&KINOU, 1));
+        let event = with(Key::Left, |m| m.control = true);
+        assert_eq!(send(&mut session, event), listed(&KINOU, 1));
+    }
+
+    #[test]
+    fn arrows_close_the_candidate_list_even_with_one_segment() {
+        for key in [Key::Left, Key::Right] {
+            let mut session = kinou();
+            next(&mut session);
+            // 一覧は消えて、選んだ候補は残る。
+            assert_eq!(press(&mut session, key), converted("機能"), "{key:?}");
+            // もう一度 space を押すと、一覧を作り直さずに、次の候補を選ぶ。
+            let mut model = kinou_model();
+            assert_eq!(
+                session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+                listed(&KINOU, 2)
+            );
+            assert!(model.list_calls.is_empty());
         }
+    }
+
+    const KIKAKU: [&str; 3] = ["新しい", "企画の", "資料"];
+    const KIKAKU_LIST: [&str; 4] = ["企画の", "規格の", "きかくの", "キカクノ"];
+
+    /// 「あたらしいきかくのしりょう」を「新しい企画の資料」に変換する test 用の model。候補は、文節の読みごとに返す。
+    fn kikaku_model() -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        words(&[
+            ("あたらしい", "新しい"),
+            ("きかく", "企画"),
+            ("しりょう", "資料"),
+        ])
+        .listing_for("あたらしい", &["新しい", "新らしい"])
+        .listing_for("きかくの", &["企画の", "規格の"])
+        .listing_for("しりょう", &["資料", "史料"])
+    }
+
+    /// 「あたらしいきかくのしりょう」を打って、3 つの文節に変換した状態。
+    fn kikaku() -> Session {
+        let mut session = typed("atarasiikikakunosiryou");
+        let mut model = kikaku_model();
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            segmented(&KIKAKU, 0)
+        );
+        // 変換は、読みの全体を 1 回だけ model に渡す。
+        assert_eq!(
+            model.calls,
+            [(String::new(), "あたらしいきかくのしりょう".to_owned())]
+        );
+        session
+    }
+
+    fn shifted(key: Key) -> KeyEvent {
+        with(key, |m| m.shift = true)
+    }
+
+    #[test]
+    fn right_arrow_selects_the_next_segment_and_returns_to_the_first() {
+        let mut session = kikaku();
+        for focus in [1, 2, 0, 1] {
+            assert_eq!(press(&mut session, Key::Right), segmented(&KIKAKU, focus));
+        }
+    }
+
+    #[test]
+    fn left_arrow_selects_the_previous_segment_and_returns_to_the_last() {
+        let mut session = kikaku();
+        for focus in [2, 1, 0, 2] {
+            assert_eq!(press(&mut session, Key::Left), segmented(&KIKAKU, focus));
+        }
+    }
+
+    #[test]
+    fn space_lists_the_candidates_of_the_selected_segment_only() {
+        let mut session = kikaku();
+        press(&mut session, Key::Right);
+        let mut model = kikaku_model();
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            segmented_list(&["新しい", "規格の", "資料"], 1, &KIKAKU_LIST, 1)
+        );
+        // 候補は、左にある表記を直前の文の後ろに足して、文節の読みから作る。
+        assert_eq!(
+            model.list_calls,
+            [("新しい".to_owned(), "きかくの".to_owned(), CANDIDATE_COUNT)]
+        );
+        assert!(model.calls.is_empty());
+        assert_eq!(
+            session.handle_key(shifted(Key::Space), &mut model),
+            segmented_list(&KIKAKU, 1, &KIKAKU_LIST, 0)
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_segment_use_the_context_and_the_selected_candidates_on_the_left() {
+        let mut session = with_context();
+        type_keys(&mut session, "atarasiikikakunosiryou");
+        let mut model = kikaku_model();
+        let mut key = |event| session.handle_key(event, &mut model);
+        key(KeyEvent::plain(Key::Space));
+        // 先頭の文節を「新らしい」、次の文節を「規格の」にしてから、末尾の文節の候補を作る。
+        key(KeyEvent::plain(Key::Space));
+        key(KeyEvent::plain(Key::Right));
+        key(KeyEvent::plain(Key::Space));
+        key(KeyEvent::plain(Key::Right));
+        assert_eq!(
+            key(KeyEvent::plain(Key::Space)),
+            segmented_list(
+                &["新らしい", "規格の", "史料"],
+                2,
+                &["資料", "史料", "しりょう", "シリョウ"],
+                1
+            )
+        );
+        let contexts: Vec<&str> = model
+            .list_calls
+            .iter()
+            .map(|(context, _, _)| context.as_str())
+            .collect();
+        assert_eq!(
+            contexts,
+            [
+                "昨日の会議で",
+                "昨日の会議で新らしい",
+                "昨日の会議で新らしい規格の"
+            ]
+        );
+    }
+
+    #[test]
+    fn arrows_close_the_candidate_list_and_keep_the_selected_candidate() {
+        let mut session = kikaku();
+        let mut model = kikaku_model();
+        let mut key = |key| session.handle_key(KeyEvent::plain(key), &mut model);
+        key(Key::Right);
+        key(Key::Space);
+        let changed = ["新しい", "規格の", "資料"];
+        assert_eq!(key(Key::Right), segmented(&changed, 2));
+        assert_eq!(key(Key::Left), segmented(&changed, 1));
+        // 戻った文節で space を押すと、一覧をもう一度表示して、選んでいた候補の次の候補を選ぶ。
+        assert_eq!(
+            key(Key::Space),
+            segmented_list(&["新しい", "きかくの", "資料"], 1, &KIKAKU_LIST, 2)
+        );
+        assert_eq!(model.list_calls.len(), 1);
+    }
+
+    #[test]
+    fn enter_and_character_commit_every_segment() {
+        let mut session = kikaku();
+        press(&mut session, Key::Right);
+        session.handle_key(KeyEvent::plain(Key::Space), &mut kikaku_model());
+        assert_eq!(
+            press(&mut session, Key::Enter),
+            committed("新しい規格の資料")
+        );
+        assert_eq!(context_seen(&mut session, "ka"), "新しい規格の資料");
+
+        let mut session = kikaku();
+        press(&mut session, Key::Left);
+        assert_eq!(
+            press(&mut session, Key::Char('k')),
+            Response {
+                commit: "新しい企画の資料".to_string(),
+                ..shown("ｋ", 1)
+            }
+        );
+
+        let mut session = kikaku();
+        press(&mut session, Key::Right);
+        assert_eq!(session.commit(), committed("新しい企画の資料"));
+    }
+
+    const ISHA: &[(&str, &str)] = &[
+        ("きょうはいしゃに", "今日歯医者に"),
+        ("きょうは", "今日は"),
+        ("いしゃに", "医者に"),
+        ("いく", "行く"),
+    ];
+
+    /// 「きょうはいしゃにいく」を打って、「今日歯医者に|行く」に変換した状態。
+    fn isha() -> Session {
+        let mut session = typed("kyouhaishaniiku");
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut words(ISHA)),
+            segmented(&["今日歯医者に", "行く"], 0)
+        );
+        session
+    }
+
+    #[test]
+    fn shifted_left_arrow_shortens_the_segment_and_converts_the_rest_again() {
+        let mut session = isha();
+        let mut model = words(ISHA);
+        let mut shorten = || session.handle_key(shifted(Key::Left), &mut model);
+        assert_eq!(shorten(), segmented(&["今日はいしゃ", "に", "行く"], 0));
+        assert_eq!(shorten(), segmented(&["今日はいし", "ゃに", "行く"], 0));
+        assert_eq!(shorten(), segmented(&["今日はい", "しゃに", "行く"], 0));
+        assert_eq!(shorten(), segmented(&["今日は", "医者に", "行く"], 0));
+        // 長さを変えた文節の読みを変換してから、右に残った読みを、左の表記を直前の文に足して変換する。
+        let call = |context: &str, reading: &str| (context.to_owned(), reading.to_owned());
+        assert_eq!(
+            model.calls,
+            [
+                call("", "きょうはいしゃ"),
+                call("今日はいしゃ", "にいく"),
+                call("", "きょうはいし"),
+                call("今日はいし", "ゃにいく"),
+                call("", "きょうはい"),
+                call("今日はい", "しゃにいく"),
+                call("", "きょうは"),
+                call("今日は", "いしゃにいく"),
+            ]
+        );
+    }
+
+    #[test]
+    fn shifted_right_arrow_lengthens_the_segment_and_converts_the_rest_again() {
+        let mut session = isha();
+        let mut model = words(ISHA);
+        let mut key = |event| session.handle_key(event, &mut model);
+        for _ in 0..4 {
+            key(shifted(Key::Left));
+        }
+        assert_eq!(
+            key(shifted(Key::Right)),
+            segmented(&["今日はい", "しゃに", "行く"], 0)
+        );
+        // 右の読みをすべて取ると、文節は 1 つになる。
+        for _ in 0..6 {
+            key(shifted(Key::Right));
+        }
+        assert_eq!(key(shifted(Key::Right)), converted("今日歯医者に行く"));
+    }
+
+    #[test]
+    fn resizing_keeps_the_segments_on_the_left() {
+        let mut session = with_context();
+        type_keys(&mut session, "atarasiikikakunosiryou");
+        let mut model = kikaku_model();
+        let mut key = |event| session.handle_key(event, &mut model);
+        key(KeyEvent::plain(Key::Space));
+        key(KeyEvent::plain(Key::Space));
+        key(KeyEvent::plain(Key::Right));
+        // 長さを変えた文節が、選ばれたままである。左の文節は、選んだ候補のままである。
+        assert_eq!(
+            key(shifted(Key::Right)),
+            segmented(&["新らしい", "企画のし", "りょう"], 1)
+        );
+        assert_eq!(
+            key(shifted(Key::Left)),
+            segmented(&["新らしい", "企画の", "資料"], 1)
+        );
+        let call = |context: &str, reading: &str| (context.to_owned(), reading.to_owned());
+        assert_eq!(
+            model.calls[1..],
+            [
+                call("昨日の会議で新らしい", "きかくのし"),
+                call("昨日の会議で新らしい企画のし", "りょう"),
+                call("昨日の会議で新らしい", "きかくの"),
+                call("昨日の会議で新らしい企画の", "しりょう"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resizing_closes_the_candidate_list_and_makes_the_candidates_again() {
+        let mut session = kikaku();
+        let mut model = kikaku_model();
+        let mut key = |event| session.handle_key(event, &mut model);
+        key(KeyEvent::plain(Key::Right));
+        key(KeyEvent::plain(Key::Space));
+        assert_eq!(
+            key(shifted(Key::Left)),
+            segmented(&["新しい", "企画", "の", "資料"], 1)
+        );
+        assert_eq!(
+            key(shifted(Key::Right)),
+            segmented(&["新しい", "企画の", "資料"], 1)
+        );
+        // 変換し直した文節では、候補の一覧を作り直す。
+        assert_eq!(
+            key(KeyEvent::plain(Key::Space)),
+            segmented_list(&["新しい", "規格の", "資料"], 1, &KIKAKU_LIST, 1)
+        );
+        assert_eq!(model.list_calls.len(), 2);
+    }
+
+    #[test]
+    fn segment_at_the_length_limit_is_not_resized() {
+        // 読みが 1 文字の文節は、短くならない。
+        let mut session = typed("ka");
+        let mut model = katakana();
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(
+            session.handle_key(shifted(Key::Left), &mut model),
+            converted("カ")
+        );
+        // 末尾の文節は、長くならない。
+        assert_eq!(
+            session.handle_key(shifted(Key::Right), &mut model),
+            converted("カ")
+        );
+        assert_eq!(model.calls.len(), 1);
+
+        let mut session = kikaku();
+        press(&mut session, Key::Left);
+        let mut model = kikaku_model();
+        assert_eq!(
+            session.handle_key(shifted(Key::Right), &mut model),
+            segmented(&KIKAKU, 2)
+        );
+        assert!(model.calls.is_empty());
+    }
+
+    #[test]
+    fn resizing_at_the_length_limit_closes_the_candidate_list() {
+        let mut session = kinou();
+        next(&mut session);
+        // 選んだ候補は残る。
+        assert_eq!(send(&mut session, shifted(Key::Right)), converted("機能"));
+    }
+
+    #[test]
+    fn shortening_the_last_segment_makes_a_new_segment() {
+        let mut session = converting();
+        let mut model = katakana();
+        assert_eq!(
+            session.handle_key(shifted(Key::Left), &mut model),
+            segmented(&["キョ", "ウ"], 0)
+        );
+        assert_eq!(
+            session.handle_key(shifted(Key::Left), &mut model),
+            segmented(&["キ", "ョウ"], 0)
+        );
+        assert_eq!(
+            press(&mut session, Key::Right),
+            segmented(&["キ", "ョウ"], 1)
+        );
+        assert_eq!(
+            session.handle_key(shifted(Key::Left), &mut model),
+            segmented(&["キ", "ョ", "ウ"], 1)
+        );
+    }
+
+    #[test]
+    fn escape_returns_to_the_reading_after_moving_and_resizing() {
+        let mut session = isha();
+        let mut model = words(ISHA);
+        session.handle_key(shifted(Key::Left), &mut model);
+        session.handle_key(KeyEvent::plain(Key::Right), &mut model);
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(
+            press(&mut session, Key::Escape),
+            shown("きょうはいしゃにいく", 10)
+        );
+        // 変換し直すと、最初の文節に戻る。
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            segmented(&["今日歯医者に", "行く"], 0)
+        );
+    }
+
+    #[test]
+    fn shifted_arrows_do_nothing_while_typing() {
+        let mut session = typed("kyou");
+        let mut model = katakana();
+        for key in [Key::Left, Key::Right] {
+            assert_eq!(
+                session.handle_key(shifted(key), &mut model),
+                shown("きょう", 3)
+            );
+        }
+        assert!(model.calls.is_empty());
     }
 
     #[test]
@@ -1098,24 +1626,31 @@ mod tests {
             events in proptest::collection::vec(any_event(), 0..80)
         ) {
             let mut session = Session::new();
-            let mut model = katakana().listing(&["一", "二", "三"]);
+            // 「か」「き」を漢字にして、文節が 2 つ以上できるようにする。
+            let mut model = words(&[("か", "火"), ("き", "木")]).listing(&["一", "二", "三"]);
             let mut before = Response::default();
             for event in events {
                 let response = session.handle_key(event, &mut model);
                 let length = response.preedit.chars().count();
                 prop_assert!(response.cursor <= length);
                 if let Some(selected) = &response.selected {
-                    // 変換中は、表記の全体が選ばれていて、cursor は末尾にある。
-                    prop_assert_eq!(selected, &(0..length));
+                    // 変換中は、文節が 1 つ選ばれていて、cursor は末尾にある。
+                    prop_assert!(selected.start < selected.end);
+                    prop_assert!(selected.end <= length);
                     prop_assert_eq!(response.cursor, length);
-                    prop_assert!(length > 0);
                 }
                 if response.candidates.is_empty() {
                     prop_assert_eq!(response.candidate, 0);
                 } else {
-                    // 候補の一覧を表示している間は、選ばれている候補が表示されている。
-                    prop_assert!(response.selected.is_some());
-                    prop_assert_eq!(&response.candidates[response.candidate], &response.preedit);
+                    // 候補の一覧を表示している間は、選ばれている候補が、選ばれている文節に表示されている。
+                    let selected = response.selected.clone().expect("変換中でない");
+                    let shown: String = response
+                        .preedit
+                        .chars()
+                        .skip(selected.start)
+                        .take(selected.len())
+                        .collect();
+                    prop_assert_eq!(&response.candidates[response.candidate], &shown);
                     for (index, candidate) in response.candidates.iter().enumerate() {
                         prop_assert!(!response.candidates[..index].contains(candidate));
                     }
@@ -1173,6 +1708,50 @@ mod tests {
                 let mut rest = committed.chars();
                 prop_assert!(context.chars().all(|c| rest.any(|d| d == c)));
             }
+        }
+
+        #[test]
+        fn conversion_keys_keep_the_reading(
+            keys in "[akstnie]{1,16}",
+            operations in proptest::collection::vec(0usize..6, 0..24),
+        ) {
+            let mut session = Session::new();
+            let mut model = words(&[("か", "火"), ("き", "木"), ("た", "田")]).listing(&["一", "二"]);
+            let reading = type_keys(&mut session, &keys);
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+            let read_before = model.calls.len();
+            for operation in operations {
+                let event = match operation {
+                    0 => KeyEvent::plain(Key::Left),
+                    1 => KeyEvent::plain(Key::Right),
+                    2 => shifted(Key::Left),
+                    3 => shifted(Key::Right),
+                    4 => KeyEvent::plain(Key::Space),
+                    _ => shifted(Key::Space),
+                };
+                let response = session.handle_key(event, &mut model);
+                prop_assert!(response.handled);
+                prop_assert_eq!(&response.commit, "");
+                prop_assert!(response.selected.is_some());
+            }
+            // model に渡す読みは、打った読みの一部である。
+            let whole = session.composition.committed();
+            for (_, part) in &model.calls[read_before..] {
+                prop_assert!(!part.is_empty());
+                prop_assert!(whole.contains(part.as_str()));
+            }
+            // 文節の読みをつなぐと、打った読みになる。
+            let joined: String = session
+                .conversion
+                .as_ref()
+                .expect("変換中でない")
+                .segments
+                .iter()
+                .map(|segment| segment.reading.as_str())
+                .collect();
+            prop_assert_eq!(joined, whole);
+            // 変換を取り消すと、変換する前の表示に戻る。
+            prop_assert_eq!(press(&mut session, Key::Escape), reading);
         }
 
         #[test]

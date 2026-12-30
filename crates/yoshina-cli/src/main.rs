@@ -7,13 +7,18 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use yoshina_core::convert::{candidates, convert};
+use yoshina_core::segment::segments;
 use yoshina_zenz::Zenz;
 
 const USAGE: &str = "\
 使い方:
-  yoshina [--model <GGUF の file>] convert [--context <直前の文>] [--candidates <数>] <読み>
+  yoshina [--model <GGUF の file>] convert [--context <直前の文>] [--segments] [--candidates <数>] <読み>
       読みを、Mac に入れた yoshina と同じ方法で変換して、表記を表示する。
+      --segments を付けると、文節ごとに、表記と読みを tab で区切って表示する。
       --candidates を付けると、候補の一覧を表示する。数は、model に作らせる候補の数である。
+  yoshina segments
+      標準入力の 1 行を 1 件として読み、読みと表記を文節に分ける。model は使わない。
+      1 行は、読みと表記を tab で区切る。1 件ごとに、文節の読みと表記を、tab で区切って 1 行に並べる。
   yoshina [--model <GGUF の file>] eval ajimee [--outputs] [--candidates <数>] <evaluation_items.json>
       AJIMEE-Bench の一致率と、1 件の変換の時間を表示する。--outputs を付けると、1 件ごとの表記も表示する。
       --candidates を付けると、正解が候補の一覧の何番目までに入るかと、一覧を作る時間も表示する。
@@ -73,9 +78,11 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         || Zenz::load(&model_path).map_err(|error| format!("{}: {error}", model_path.display()));
     let command: Vec<&str> = args.iter().map(String::as_str).collect();
     match command.as_slice() {
+        ["segments"] => split_pairs(),
         ["convert", ..] => {
             let mut rest = args[1..].to_vec();
             let context = take_option(&mut rest, "--context")?.unwrap_or_default();
+            let show_segments = take_flag(&mut rest, "--segments");
             let count = take_count(&mut rest)?;
             let [reading] = rest.as_slice() else {
                 return Err(USAGE.to_owned());
@@ -86,6 +93,11 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             println!("{surface}");
             eprintln!("{elapsed:.1} ms");
+            if show_segments {
+                for segment in segments(reading, &surface) {
+                    println!("{}\t{}", segment.surface, segment.reading);
+                }
+            }
             if let Some(count) = count {
                 let started = Instant::now();
                 let list = candidates(&mut zenz, &context, reading, &surface, count);
@@ -268,6 +280,24 @@ fn evaluate(
             lengths[lengths.len() - 1]
         );
         println!("候補の一覧を作る時間: {}", summarize(&mut list_times));
+    }
+    Ok(())
+}
+
+/// 標準入力から、tab で区切った読みと表記を読み、文節の読みと表記を、tab で区切って 1 行に並べる。
+fn split_pairs() -> Result<(), String> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for (number, line) in std::io::stdin().lock().lines().enumerate() {
+        let line = line.map_err(|error| error.to_string())?;
+        let Some((reading, surface)) = line.split_once('\t') else {
+            return Err(format!("{} 行目に、表記が無い", number + 1));
+        };
+        let fields: Vec<String> = segments(reading, surface)
+            .into_iter()
+            .flat_map(|segment| [segment.reading, segment.surface])
+            .collect();
+        writeln!(out, "{}", fields.join("\t")).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
