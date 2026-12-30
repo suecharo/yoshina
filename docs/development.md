@@ -1,23 +1,6 @@
 # 開発の手順
 
-yoshina を build して、test と測定を実行する手順と、Mac に入れる手順を書く。構成と制約は [architecture.md](architecture.md) にある。
-
-## 道具を入れる
-
-```bash
-xcode-select --install
-brew install rust
-```
-
-## model の file を置く
-
-Hugging Face の `Miwa-Keita/zenz-v3.5-xsmall-gguf` にある `ggml-model-Q8_0.gguf` を、`<model を置く dir>/zenz-v3.5-xsmall/` に置く。`<model を置く dir>` が既定の場所のときは、次のとおりである。
-
-```bash
-mkdir -p ~/.local/share/yoshina/models/zenz-v3.5-xsmall
-curl -L --fail -o ~/.local/share/yoshina/models/zenz-v3.5-xsmall/ggml-model-Q8_0.gguf \
-  https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf/resolve/main/ggml-model-Q8_0.gguf
-```
+yoshina の test と測定を実行する手順と、表と icon を作り直す手順を書く。道具と model の file を用意する手順と、Mac に入れる手順は [install.md](install.md)、構成と制約は [architecture.md](architecture.md) にある。
 
 ## build と test
 
@@ -28,31 +11,9 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
 
-model の file が無いと、`cargo test` は失敗する。Mac に入れた yoshina は、読みを変換できない。
+model の file が無いと、`cargo test` は失敗する。
 
-## Mac に入れる
-
-```bash
-macos/install.sh
-```
-
-`macos/install.sh` は、変換の本体と macOS の IME の app を build し、bundle を ad-hoc 署名して、`~/Library/Input Methods/yoshina.app` と入れ替える。その後に、動いている yoshina を止める。macOS は、入力ソースを yoshina に切り替えたときか、入力先の focus を外して戻したときに、置き換えた yoshina を起動する。続けて、置いた bundle を、入力ソースとして macOS に登録する。最後に、yoshina が入っていない、app ごとの入力ソースの cache を消す。
-
-最初の 1 回だけ、入力ソースに yoshina を足す。
-
-1. システム設定の「キーボード」を開き、「入力ソース」の「編集…」を押す
-2. 「+」を押し、「日本語」の中の yoshina を選んで、「追加」を押す
-3. menu bar の入力メニューから yoshina を選ぶ
-
-macOS は、sandbox の中で動く app ごとに、入力ソースの一覧の cache を持つ。cache は `$(getconf DARWIN_USER_CACHE_DIR)<app の bundle ID>/` の `com.apple.IntlDataCache.le` と `com.apple.IntlDataCache.le.kbdx` である。macOS は、入力ソースを足しても、cache を作り直さない。
-
-- cache に yoshina が無い app で、yoshina に切り替えると、app が落ちる。macOS の、入力ソースを切り替える表示が、cache に無い入力ソースを扱えないためである
-- システム設定の cache に yoshina が無いと、yoshina が「日本語」の一覧に出ない
-- `macos/install.sh` が cache を消すと、macOS は、app を次に起動したときに、cache を作り直す。yoshina を入れたときに動いていた app は、終了して開き直すまで、古い一覧を使う
-
-Mac から消すときは、入力ソースから yoshina を外してから、`~/Library/Input Methods/yoshina.app` を消す。
-
-bundle を作るだけのときは、`macos/build.sh` を実行する。bundle は `target/macos/yoshina.app` にできる。
+code を直した yoshina を Mac で使うときは、`macos/install.sh` を実行する。bundle を作るだけのときは、`macos/build.sh` を実行する。bundle は `target/macos/yoshina.app` にできる。
 
 ## 入力先の動きを記録する
 
@@ -80,11 +41,11 @@ cargo run -p yoshina-core --example compare_romaji <Mozc の repo>/src/data/pree
 
 ## icon を作り直す
 
-入力メニューに出す icon の形は、`macos/icon/make_icon.swift` にある。形を直したときは、`macos/Resources/icon.tiff` を作り直す。
+icon の形は、`macos/icon/make_icon.swift` にある。形を直したときは、入力メニューに出す `macos/Resources/icon.tiff` と、README に載せる `macos/icon/icon.png` を作り直す。
 
 ```bash
 swiftc -O -o target/make_icon macos/icon/make_icon.swift -framework AppKit
-target/make_icon macos/Resources/icon.tiff
+target/make_icon macos/Resources/icon.tiff macos/icon/icon.png
 ```
 
 ## カタカナの語と英語のつづりの表を作り直す
@@ -97,19 +58,6 @@ cargo test -p yoshina-core english
 ```
 
 `yoshina.tsv` は、手で書く。2 つの辞書に無い語と、同じ読みのつづりの順番を足す。1 行に、カタカナの語と英語のつづりを tab で区切って書き、同じ語の行は、先に使うつづりを先に書く。
-
-## 学習の data を消す
-
-yoshina が覚えた内容と、予測の候補に使う組をすべて消すときは、動いている yoshina を止めてから、`<学習の data を置く dir>` を消す。yoshina は、覚えた内容と組を memory にも持っているので、止めずに消すと、次の確定で file を作り直し、消す前に覚えた内容で変換を続ける。`<学習の data を置く dir>` が既定の場所のときは、次のとおりである。
-
-```bash
-killall yoshina
-rm -r ~/.local/share/yoshina/learning
-```
-
-macOS は、次に yoshina が使われたときに、yoshina を起動する。
-
-予測の候補に使う組だけを消すときは、同じ手順で、`<学習の data を置く dir>` の `predictions.tsv` だけを消す。
 
 ## 学習と予測の候補の時間を測る
 

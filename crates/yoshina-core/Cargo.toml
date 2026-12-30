@@ -2,6 +2,8 @@
 name = "yoshina-core"
 version.workspace = true
 edition.workspace = true
+# `data/english/` に、UniDic と JMdict から作った表がある。
+license = "Apache-2.0 AND BSD-3-Clause AND CC-BY-SA-4.0"
 publish.workspace = true
 
 [dev-dependencies]

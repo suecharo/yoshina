@@ -1,11 +1,12 @@
 import AppKit
 import CoreText
 
-// 入力メニューに出す icon を描いて、TIFF に書き出す。
-// 使い方: swiftc -O -o <出力する実行 file> make_icon.swift -framework AppKit && <実行 file> <出力する TIFF>
+// 入力メニューに出す icon の TIFF と、README に載せる icon の PNG を書き出す。
+// 使い方: swiftc -O -o <出力する実行 file> make_icon.swift -framework AppKit && <実行 file> <出力する TIFF> <出力する PNG>
 //
-// icon は、黒と透明だけで描く。macOS が、menu bar の文字の色に合わせて塗り直す。
+// TIFF の icon は、黒と透明だけで描く。macOS が、menu bar の文字の色に合わせて塗り直す。
 // 形は 16 x 16 の座標で決めてあり、16 pt の 1 倍と 2 倍の画像を 1 つの TIFF に入れる。
+// PNG の icon は、同じ形を白い角丸の上に描く。暗い配色の画面でも見えるようにするためである。
 
 let frame = CGRect(x: 1.0, y: 1.0, width: 12.6, height: 12.6)
 
@@ -74,7 +75,20 @@ func drawIcon(in context: CGContext) {
     context.fillPath()
 }
 
-func render(scale: CGFloat) -> NSBitmapImageRep {
+/// 白い角丸の上に、icon を小さくして置く。
+func drawIconOnTile(in context: CGContext) {
+    let tile = CGRect(x: 0, y: 0, width: 16, height: 16)
+    context.setFillColor(NSColor.white.cgColor)
+    context.addPath(CGPath(roundedRect: tile, cornerWidth: 3.6, cornerHeight: 3.6, transform: nil))
+    context.fillPath()
+    // icon の線の外側は、x と y のどちらも 0.4 から 15.7 までである。
+    context.translateBy(x: 8, y: 8)
+    context.scaleBy(x: 0.72, y: 0.72)
+    context.translateBy(x: -8.05, y: -8.05)
+    drawIcon(in: context)
+}
+
+func render(scale: CGFloat, draw: (CGContext) -> Void) -> NSBitmapImageRep {
     let pixels = Int(16 * scale)
     guard
         let rep = NSBitmapImageRep(
@@ -89,16 +103,20 @@ func render(scale: CGFloat) -> NSBitmapImageRep {
     guard let graphics = NSGraphicsContext(bitmapImageRep: rep) else {
         fatalError("画像を作れない")
     }
-    drawIcon(in: graphics.cgContext)
+    draw(graphics.cgContext)
     graphics.flushGraphics()
     return rep
 }
 
-guard CommandLine.arguments.count > 1 else {
-    fatalError("出力する TIFF の path を渡す")
+guard CommandLine.arguments.count > 2 else {
+    fatalError("出力する TIFF と PNG の path を渡す")
 }
-let reps = [render(scale: 1), render(scale: 2)]
-guard let data = NSBitmapImageRep.representationOfImageReps(in: reps, using: .tiff, properties: [:]) else {
+let reps = [render(scale: 1, draw: drawIcon), render(scale: 2, draw: drawIcon)]
+guard let tiff = NSBitmapImageRep.representationOfImageReps(in: reps, using: .tiff, properties: [:]) else {
     fatalError("TIFF を作れない")
 }
-try data.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+guard let png = render(scale: 16, draw: drawIconOnTile).representation(using: .png, properties: [:]) else {
+    fatalError("PNG を作れない")
+}
+try tiff.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+try png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
