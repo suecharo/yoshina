@@ -6,6 +6,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::ops::Range;
 use std::path::Path;
 
+use yoshina_core::date::Date;
 use yoshina_core::model::NoModel;
 use yoshina_core::session::{Response, Session};
 use yoshina_zenz::Zenz;
@@ -40,11 +41,20 @@ pub struct YoshinaResponse {
     /// 選ばれている文節が無いときは、長さが 0 である。
     pub selected_start: u32,
     pub selected_length: u32,
-    /// 候補の一覧。候補を改行で区切る。一覧を表示しないときは空である。
-    /// 同じ `YoshinaSession` の関数を次に呼ぶまで読める。
+    /// 候補の一覧。候補を改行で区切る。説明がある候補は、表記と説明を tab で区切る。
+    /// 一覧を表示しないときは空である。同じ `YoshinaSession` の関数を次に呼ぶまで読める。
     pub candidates: *const c_char,
     /// `candidates` の中の、選ばれている候補の位置。先頭が 0 である。
     pub candidate: u32,
+}
+
+/// 西暦の日付。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct YoshinaDate {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
 }
 
 /// 先頭から `chars` 文字ぶんの長さを、UTF-16 の単位で返す。
@@ -89,11 +99,22 @@ impl YoshinaSession {
         if response.handled {
             self.shown = shown;
         }
-        // 候補を改行で区切るので、候補の中の改行は空白にする。
+        // 候補を改行で、表記と説明を tab で区切るので、候補の中の改行と tab は空白にする。
+        let plain = |text: &str| text.replace(['\n', '\r', '\t'], " ");
         let candidates: Vec<String> = response
             .candidates
             .iter()
-            .map(|candidate| candidate.replace(['\n', '\r'], " "))
+            .map(|candidate| {
+                if candidate.description.is_empty() {
+                    plain(&candidate.surface)
+                } else {
+                    format!(
+                        "{}\t{}",
+                        plain(&candidate.surface),
+                        plain(&candidate.description)
+                    )
+                }
+            })
             .collect();
         // 読み、確定する文字、候補は、NUL を含まない。
         self.commit = CString::new(response.commit).unwrap_or_default();
@@ -212,6 +233,7 @@ pub unsafe extern "C" fn yoshina_session_free(session: *mut YoshinaSession) {
 /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` を使う。
 ///
 /// `model` が NULL のときは、読みをそのまま表記にする。
+/// `today` は今日の日付で、日付の候補に使う。暦に無い日付のときは、日付の候補を作らない。
 ///
 /// # Safety
 ///
@@ -225,6 +247,7 @@ pub unsafe extern "C" fn yoshina_session_handle_key(
     key_code: u16,
     text: *const c_char,
     modifiers: u32,
+    today: YoshinaDate,
 ) -> YoshinaResponse {
     let Some(session) = (unsafe { session.as_mut() }) else {
         return empty_response();
@@ -235,6 +258,9 @@ pub unsafe extern "C" fn yoshina_session_handle_key(
         unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
     };
     let event = key_event(key_code, text, modifiers);
+    session
+        .session
+        .set_today(Date::new(today.year, today.month, today.day));
     let response = match unsafe { model.as_mut() } {
         Some(model) => session.session.handle_key(event, &mut model.zenz),
         None => session.session.handle_key(event, &mut NoModel),
@@ -260,6 +286,7 @@ pub unsafe extern "C" fn yoshina_session_commit(session: *mut YoshinaSession) ->
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use yoshina_core::candidate::Candidate;
 
     const KEY_RETURN: u16 = 0x24;
     const KEY_SPACE: u16 = 0x31;
@@ -308,7 +335,10 @@ mod tests {
         cursor: u32,
         /// 選ばれている文節の、先頭の位置と長さ。
         selected: (u32, u32),
+        /// 候補の表記。
         candidates: Vec<String>,
+        /// 候補の説明。`candidates` と同じ順に並ぶ。
+        descriptions: Vec<String>,
         candidate: u32,
     }
 
@@ -320,6 +350,15 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
+        // 1 行が 1 つの候補で、説明がある候補は、表記と説明を tab で区切ってある。
+        let (candidates, descriptions) = read(response.candidates)
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let (surface, description) = line.split_once('\t').unwrap_or((line, ""));
+                (surface.to_owned(), description.to_owned())
+            })
+            .unzip();
         Seen {
             handled: response.handled,
             update_preedit: response.update_preedit,
@@ -327,14 +366,23 @@ mod tests {
             preedit: read(response.preedit),
             cursor: response.cursor,
             selected: (response.selected_start, response.selected_length),
-            candidates: read(response.candidates)
-                .split('\n')
-                .filter(|candidate| !candidate.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            candidates,
+            descriptions,
             candidate: response.candidate,
         }
     }
+
+    /// 日付を渡さないときに渡す値。暦に無い日付である。
+    const NO_DATE: YoshinaDate = YoshinaDate {
+        year: 0,
+        month: 0,
+        day: 0,
+    };
+    const TODAY: YoshinaDate = YoshinaDate {
+        year: 2026,
+        month: 12,
+        day: 30,
+    };
 
     impl Handle {
         fn new() -> Self {
@@ -353,9 +401,21 @@ mod tests {
             text: &str,
             modifiers: u32,
         ) -> Seen {
+            self.key_on(NO_DATE, model, key_code, text, modifiers)
+        }
+
+        /// 今日の日付を `today` として、key を 1 つ処理する。
+        fn key_on(
+            &self,
+            today: YoshinaDate,
+            model: *mut YoshinaModel,
+            key_code: u16,
+            text: &str,
+            modifiers: u32,
+        ) -> Seen {
             let text = CString::new(text).unwrap();
             seen(unsafe {
-                yoshina_session_handle_key(self.0, model, key_code, text.as_ptr(), modifiers)
+                yoshina_session_handle_key(self.0, model, key_code, text.as_ptr(), modifiers, today)
             })
         }
 
@@ -393,6 +453,7 @@ mod tests {
             cursor: 0,
             selected: (0, 0),
             candidates: Vec::new(),
+            descriptions: Vec::new(),
             candidate: 0,
         }
     }
@@ -406,6 +467,7 @@ mod tests {
             cursor,
             selected: (0, 0),
             candidates: Vec::new(),
+            descriptions: Vec::new(),
             candidate: 0,
         }
     }
@@ -414,6 +476,11 @@ mod tests {
     fn listed(candidates: &[&str], index: usize) -> Seen {
         Seen {
             candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            // 説明は、表記の文字の種類から決まる。
+            descriptions: candidates
+                .iter()
+                .map(|&c| Candidate::new(c).description)
+                .collect(),
             candidate: index as u32,
             ..converted(candidates[index])
         }
@@ -508,12 +575,12 @@ mod tests {
         let handle = Handle::new();
         let no_model = std::ptr::null_mut();
         let null_text = unsafe {
-            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, std::ptr::null(), 0)
+            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, std::ptr::null(), 0, NO_DATE)
         };
         assert_eq!(seen(null_text), passed());
         let invalid = [0xFFu8 as c_char, 0];
         let invalid_text = unsafe {
-            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, invalid.as_ptr(), 0)
+            yoshina_session_handle_key(handle.0, no_model, KEY_LETTER, invalid.as_ptr(), 0, NO_DATE)
         };
         assert_eq!(seen(invalid_text), passed());
     }
@@ -540,7 +607,7 @@ mod tests {
         let text = CString::new("a").unwrap();
         assert_eq!(
             seen(unsafe {
-                yoshina_session_handle_key(null, no_model, KEY_LETTER, text.as_ptr(), 0)
+                yoshina_session_handle_key(null, no_model, KEY_LETTER, text.as_ptr(), 0, TODAY)
             }),
             passed()
         );
@@ -624,31 +691,139 @@ mod tests {
             preedit: "二".to_string(),
             cursor: 1,
             selected: Some(0..1),
-            candidates: vec!["一".to_string(), "二".to_string(), "三\n四".to_string()],
+            candidates: vec![
+                Candidate::described("一", ""),
+                Candidate::described("二", "説明"),
+                Candidate::described("三\n四\t五", "あ\tい\r\nう"),
+            ],
             candidate: 1,
             ..Response::default()
         });
         let candidates = unsafe { CStr::from_ptr(response.candidates) };
-        assert_eq!(candidates.to_str().unwrap(), "一\n二\n三 四");
+        // 説明がある候補は、表記と説明を tab で区切る。候補の中の改行と tab は、空白にする。
+        assert_eq!(
+            candidates.to_str().unwrap(),
+            "一\n二\t説明\n三 四 五\tあ い  う"
+        );
         assert_eq!(response.candidate, 1);
         let hidden = session.respond(Response::default());
         assert_eq!(unsafe { CStr::from_ptr(hidden.candidates) }.to_bytes(), b"");
     }
 
     #[test]
+    fn handle_key_lists_dates_when_today_is_passed() {
+        let handle = Handle::new();
+        handle.type_keys("kyou");
+        let no_model = std::ptr::null_mut();
+        handle.key_on(TODAY, no_model, KEY_SPACE, " ", 0);
+        let second = handle.key_on(TODAY, no_model, KEY_SPACE, " ", 0);
+        assert_eq!(
+            second.candidates,
+            [
+                "きょう",
+                "キョウ",
+                "2026/12/30",
+                "2026-12-30",
+                "2026年12月30日"
+            ]
+        );
+        assert_eq!(
+            second.descriptions,
+            [
+                "ひらがな",
+                "カタカナ",
+                "今日の日付",
+                "今日の日付",
+                "今日の日付"
+            ]
+        );
+        assert_eq!(second.candidate, 1);
+        let third = handle.key_on(TODAY, no_model, KEY_SPACE, " ", 0);
+        assert_eq!(third.preedit, "2026/12/30");
+        // 選ばれている文節の長さは、UTF-16 の単位で数える。
+        assert_eq!(third.selected, (0, 10));
+        assert_eq!(
+            handle.key_on(TODAY, no_model, KEY_RETURN, "\r", 0),
+            committed("2026/12/30")
+        );
+    }
+
+    #[test]
+    fn handle_key_date_off_the_calendar_lists_no_dates() {
+        for today in [
+            NO_DATE,
+            YoshinaDate {
+                year: 2026,
+                month: 2,
+                day: 30,
+            },
+            YoshinaDate {
+                year: -1,
+                month: 1,
+                day: 1,
+            },
+            YoshinaDate {
+                year: 2026,
+                month: u32::MAX,
+                day: u32::MAX,
+            },
+        ] {
+            let handle = Handle::new();
+            handle.type_keys("kyou");
+            let no_model = std::ptr::null_mut();
+            handle.key_on(today, no_model, KEY_SPACE, " ", 0);
+            assert_eq!(
+                handle.key_on(today, no_model, KEY_SPACE, " ", 0),
+                listed(&["きょう", "キョウ"], 1)
+            );
+        }
+    }
+
+    #[test]
+    fn handle_key_converted_number_lists_the_fullwidth_surface() {
+        let handle = Handle::new();
+        handle.type_keys("3.5");
+        assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("3.5"));
+        let second = handle.key(KEY_SPACE, " ", 0);
+        assert_eq!(second.candidates, ["3.5", "３．５"]);
+        assert_eq!(second.descriptions, ["", "全角"]);
+        assert_eq!(second.preedit, "３．５");
+        assert_eq!(second.candidate, 1);
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("３．５"));
+    }
+
+    #[test]
+    fn handle_key_digits_are_fullwidth_until_they_are_converted() {
+        let handle = Handle::new();
+        assert_eq!(handle.type_keys("3."), shown("３．", 2));
+        assert_eq!(handle.type_keys("5"), shown("３．５", 3));
+        assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("3.5"));
+        assert_eq!(handle.key(KEY_ESCAPE, "\u{1b}", 0), shown("３．５", 3));
+        assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("3.5"));
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("3.5"));
+        // 変換せずに確定すると、表示のとおり全角である。
+        handle.type_keys("2026/12/29");
+        assert_eq!(
+            handle.key(KEY_RETURN, "\r", 0),
+            committed("２０２６・１２・２９")
+        );
+    }
+
+    #[test]
     fn handle_key_selection_change_updates_the_preedit_with_the_same_text() {
         let handle = Handle::new();
-        assert_eq!(handle.type_keys("100"), shown("100", 3));
-        assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("100"));
+        // 全角の記号だけの読みは、変換しても同じ文字で、候補が 1 つである。
+        assert_eq!(handle.type_keys("!"), shown("！", 1));
+        assert_eq!(handle.key(KEY_SPACE, " ", 0), converted("！"));
         // 候補が 1 つのときは、文字が変わらなくても、候補の一覧を返す。
         assert_eq!(
             handle.key(KEY_SPACE, " ", 0),
             Seen {
                 update_preedit: false,
-                ..listed(&["100"], 0)
+                ..listed(&["！"], 0)
             }
         );
-        assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), shown("100", 3));
+        assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), shown("！", 1));
     }
 
     #[test]
@@ -748,14 +923,80 @@ mod tests {
     fn model_keeps_symbols_and_letters_in_the_reading() {
         let model = LoadedModel::new();
         let surface = Handle::new().convert(&model, "uriageha100%tassei").preedit;
-        assert!(surface.contains("100％"), "{surface}");
+        assert!(surface.contains("100%"), "{surface}");
         assert!(surface.ends_with("達成"), "{surface}");
+        let surface = Handle::new().convert(&model, "hontou?").preedit;
+        assert!(surface.ends_with('？'), "{surface}");
         assert_eq!(
             Handle::new().convert(&model, "PCwokau"),
             segmented(&["PCを", "買う"], 0)
         );
+        // ひらがなにならなかった英字は、半角になる。
         let surface = Handle::new().convert(&model, "kank").preedit;
-        assert!(surface.ends_with('ｋ'), "{surface}");
+        assert!(surface.ends_with('k'), "{surface}");
+        assert_eq!(
+            Handle::new().convert(&model, "5kgnokome"),
+            segmented(&["5kgの", "米"], 0)
+        );
+    }
+
+    #[test]
+    fn model_converts_the_kana_next_to_numbers_with_symbols() {
+        let model = LoadedModel::new();
+        for (keys, surface) in [
+            ("3.5mannenn", "3.5万円"),
+            ("5,000enn", "5,000円"),
+            ("2,3nichi", "2、3日"),
+            ("10:30niatumaru", "10:30に集まる"),
+            ("2026/12/29made", "2026/12/29まで"),
+            ("090-1234-5678nidennwasuru", "090-1234-5678に電話する"),
+            ("100%tadasii", "100%正しい"),
+            ("goukeiha3.", "合計は3。"),
+        ] {
+            assert_eq!(
+                Handle::new().convert(&model, keys).preedit,
+                surface,
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_lists_dates_from_the_fourth_candidate() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        handle.type_keys("kinou");
+        let space = || handle.key_on(TODAY, model.0, KEY_SPACE, " ", 0);
+        assert_eq!(space(), converted("昨日"));
+        let second = space();
+        assert_eq!(
+            second.candidates,
+            [
+                "昨日",
+                "きのう",
+                "機能",
+                "2026/12/29",
+                "2026-12-29",
+                "2026年12月29日",
+                "キノウ"
+            ]
+        );
+        assert_eq!(
+            second.descriptions,
+            [
+                "",
+                "ひらがな",
+                "",
+                "昨日の日付",
+                "昨日の日付",
+                "昨日の日付",
+                "カタカナ"
+            ]
+        );
+        // 2 番目と 3 番目の候補を選ぶ space の回数は、日付の候補があっても変わらない。
+        assert_eq!(second.preedit, "きのう");
+        assert_eq!(space().preedit, "機能");
+        assert_eq!(space().preedit, "2026/12/29");
     }
 
     #[test]
@@ -866,10 +1107,15 @@ mod tests {
         let model = LoadedModel::new();
         let handle = Handle::new();
         handle.convert(&model, "100enn");
-        let candidates = handle.key_with(model.0, KEY_SPACE, " ", 0).candidates;
+        let second = handle.key_with(model.0, KEY_SPACE, " ", 0);
+        let candidates = second.candidates;
         assert_eq!(candidates[0], "100円");
         assert!(candidates.contains(&"100えん".to_owned()), "{candidates:?}");
-        assert!(candidates.iter().all(|candidate| candidate.contains("100")));
+        // 末尾は、変換で表示した表記を全角にした候補である。ほかの候補は、読みの数字をそのまま持つ。
+        let (last, others) = candidates.split_last().unwrap();
+        assert_eq!(last, "１００円");
+        assert_eq!(second.descriptions.last().unwrap(), "全角");
+        assert!(others.iter().all(|candidate| candidate.contains("100")));
     }
 
     #[test]

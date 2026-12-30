@@ -2,8 +2,10 @@
 
 use std::ops::Range;
 
+use crate::candidate::{Candidate, candidate_list};
 use crate::composition::Composition;
-use crate::convert::{CANDIDATE_COUNT, candidates, convert};
+use crate::convert::{CANDIDATE_COUNT, convert};
+use crate::date::Date;
 use crate::key::{Key, KeyEvent};
 use crate::model::{Model, context_tail};
 use crate::segment::segments;
@@ -22,7 +24,7 @@ pub struct Response {
     /// `preedit` の中の、選ばれている文節の範囲。先頭から数えた文字の数である。入力中は `None` である。
     pub selected: Option<Range<usize>>,
     /// 候補の一覧。一覧を表示しないときは空である。
-    pub candidates: Vec<String>,
+    pub candidates: Vec<Candidate>,
     /// `candidates` の中の、選ばれている候補の位置。
     pub candidate: usize,
 }
@@ -33,7 +35,7 @@ struct ConvertedSegment {
     /// 文節の読み。
     reading: String,
     /// 候補。先頭は、変換で最初に表示した表記である。候補の一覧を作る前は、先頭の 1 つだけを持つ。
-    candidates: Vec<String>,
+    candidates: Vec<Candidate>,
     /// 選ばれている候補の位置。
     selected: usize,
     /// 候補の一覧を作ったか。
@@ -44,14 +46,14 @@ impl ConvertedSegment {
     fn new(reading: String, surface: String) -> Self {
         ConvertedSegment {
             reading,
-            candidates: vec![surface],
+            candidates: vec![Candidate::new(surface)],
             selected: 0,
             listed: false,
         }
     }
 
     fn surface(&self) -> &str {
-        &self.candidates[self.selected]
+        &self.candidates[self.selected].surface
     }
 }
 
@@ -158,11 +160,18 @@ pub struct Session {
     conversion: Option<Conversion>,
     /// 直前の文。同じ入力先に確定した表記をつないだものの、末尾の部分である。
     context: String,
+    /// 今日の日付。日付の候補を作るときに使う。`None` のときは、日付の候補を作らない。
+    today: Option<Date>,
 }
 
 impl Session {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 今日の日付を設定する。変換の本体は時計を読まないので、呼ぶ側が、key を渡す前に設定する。
+    pub fn set_today(&mut self, today: Option<Date>) {
+        self.today = today;
     }
 
     /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` に読みを渡す。
@@ -193,7 +202,7 @@ impl Session {
         match input {
             Input::Char(c) => self.composition.insert(c),
             Input::Space => {
-                let reading = self.composition.committed();
+                let reading = self.composition.reading();
                 let surface = convert(model, &self.context, &reading);
                 self.conversion = Some(Conversion::new(&reading, &surface));
             }
@@ -246,6 +255,7 @@ impl Session {
     /// 候補は、左にある表記を直前の文の後ろに足して作る。
     /// 末尾の候補の次は、先頭の候補である。先頭の候補の前は、末尾の候補である。
     fn select_candidate(&mut self, model: &mut dyn Model, forward: bool) {
+        let today = self.today;
         let Some(conversion) = &mut self.conversion else {
             return;
         };
@@ -257,8 +267,14 @@ impl Session {
         let segment = &mut conversion.segments[conversion.focus];
         if !segment.listed {
             let first = segment.surface().to_owned();
-            segment.candidates =
-                candidates(model, &left, &segment.reading, &first, CANDIDATE_COUNT);
+            segment.candidates = candidate_list(
+                model,
+                &left,
+                &segment.reading,
+                &first,
+                CANDIDATE_COUNT,
+                today,
+            );
             segment.selected = 0;
             segment.listed = true;
         }
@@ -396,6 +412,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::convert::CANDIDATE_COUNT;
+    use crate::date::Date;
     use crate::kana::to_katakana;
     use crate::key::Modifiers;
     use crate::model::testing::{Fake, replace_words};
@@ -467,7 +484,7 @@ mod tests {
     /// 候補の一覧を表示している変換中の表示。`index` の位置の候補が選ばれている。
     fn listed(candidates: &[&str], index: usize) -> Response {
         Response {
-            candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            candidates: candidates.iter().map(|&c| Candidate::new(c)).collect(),
             candidate: index,
             ..converted(candidates[index])
         }
@@ -493,7 +510,7 @@ mod tests {
     fn segmented_list(parts: &[&str], focus: usize, candidates: &[&str], index: usize) -> Response {
         assert_eq!(parts[focus], candidates[index]);
         Response {
-            candidates: candidates.iter().map(|&c| c.to_owned()).collect(),
+            candidates: candidates.iter().map(|&c| Candidate::new(c)).collect(),
             candidate: index,
             ..segmented(parts, focus)
         }
@@ -517,7 +534,7 @@ mod tests {
     #[test]
     fn empty_reading_starts_with_letters_digits_and_symbols() {
         assert_eq!(type_keys(&mut Session::new(), "k"), shown("ｋ", 1));
-        assert_eq!(type_keys(&mut Session::new(), "1"), shown("1", 1));
+        assert_eq!(type_keys(&mut Session::new(), "1"), shown("１", 1));
         assert_eq!(type_keys(&mut Session::new(), ","), shown("、", 1));
         assert_eq!(type_keys(&mut Session::new(), "("), shown("（", 1));
         assert_eq!(type_keys(&mut Session::new(), "S"), shown("S", 1));
@@ -725,6 +742,102 @@ mod tests {
     }
 
     #[test]
+    fn digits_and_marks_are_shown_and_committed_fullwidth() {
+        let mut session = Session::new();
+        assert_eq!(type_keys(&mut session, "3."), shown("３．", 2));
+        assert_eq!(type_keys(&mut session, "5"), shown("３．５", 3));
+        assert_eq!(press(&mut session, Key::Enter), committed("３．５"));
+
+        let mut session = typed("2026/12/29");
+        assert_eq!(session.commit(), committed("２０２６・１２・２９"));
+    }
+
+    #[test]
+    fn space_converts_digits_and_the_marks_inside_numbers_as_halfwidth() {
+        for (keys, surface) in [
+            ("3.5", "3.5"),
+            ("2026/12/29", "2026/12/29"),
+            ("090-1234-5678", "090-1234-5678"),
+            ("100%", "100%"),
+            ("1+1=2", "1+1=2"),
+        ] {
+            let mut session = typed(keys);
+            assert_eq!(
+                press(&mut session, Key::Space),
+                converted(surface),
+                "{keys}"
+            );
+            assert_eq!(
+                press(&mut session, Key::Enter),
+                committed(surface),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn space_converts_the_reading_with_halfwidth_digits_and_marks() {
+        let mut session = typed("5,000en");
+        assert_eq!(type_keys(&mut session, "n"), shown("５，０００えん", 7));
+        let mut model = words(&[("えん", "円")]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("5,000円")
+        );
+        assert_eq!(model.calls[0].1, "5,000えん");
+
+        // 数字の一部でない記号は、変換で全角の句読点になる。
+        let mut session = typed("goukeiha3.");
+        let mut model = words(&[("ごうけい", "合計")]);
+        assert_eq!(
+            session
+                .handle_key(KeyEvent::plain(Key::Space), &mut model)
+                .preedit,
+            "合計は3。"
+        );
+        assert_eq!(model.calls[0].1, "ごうけいは3。");
+    }
+
+    #[test]
+    fn escape_after_conversion_returns_to_the_fullwidth_reading() {
+        let mut session = typed("3.5");
+        assert_eq!(press(&mut session, Key::Space), converted("3.5"));
+        assert_eq!(press(&mut session, Key::Escape), shown("３．５", 3));
+    }
+
+    #[test]
+    fn space_converts_leftover_letters_as_halfwidth() {
+        let mut session = typed("5kgnokome");
+        let mut model = words(&[("こめ", "米")]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            segmented(&["5kgの", "米"], 0)
+        );
+        assert_eq!(model.calls[0].1, "5kgのこめ");
+        // 変換を取り消すと、打ったときの表示に戻る。
+        assert_eq!(press(&mut session, Key::Escape), shown("５ｋｇのこめ", 6));
+    }
+
+    #[test]
+    fn enter_commits_leftover_letters_and_digits_fullwidth() {
+        let mut session = typed("5kg");
+        assert_eq!(press(&mut session, Key::Enter), committed("５ｋｇ"));
+        // 入力先が変わるときも、表示されている文字を確定する。
+        let mut session = typed("5kg");
+        assert_eq!(session.commit(), committed("５ｋｇ"));
+    }
+
+    #[test]
+    fn space_keeps_letters_typed_with_shift() {
+        let mut session = typed("PCwokau");
+        let mut model = words(&[("かう", "買う")]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            segmented(&["PCを", "買う"], 0)
+        );
+    }
+
+    #[test]
     fn space_on_an_empty_reading_passes_to_the_app() {
         let mut session = Session::new();
         let mut model = katakana();
@@ -801,7 +914,7 @@ mod tests {
             press(&mut session, Key::Char('1')),
             Response {
                 commit: "キョウ".to_string(),
-                ..shown("1", 1)
+                ..shown("１", 1)
             }
         );
         let mut session = converting();
@@ -896,6 +1009,89 @@ mod tests {
             [(String::new(), "きのう".to_owned(), CANDIDATE_COUNT)]
         );
         assert!(model.calls.is_empty());
+    }
+
+    /// 候補の一覧の、表記と説明の組。
+    fn rows(response: &Response) -> Vec<(&str, &str)> {
+        response
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.surface.as_str(), candidate.description.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn candidates_have_descriptions() {
+        let mut session = kinou();
+        assert_eq!(
+            rows(&next(&mut session)),
+            [
+                ("昨日", ""),
+                ("機能", ""),
+                ("帰納", ""),
+                ("きのう", "ひらがな"),
+                ("キノウ", "カタカナ")
+            ]
+        );
+    }
+
+    #[test]
+    fn candidates_of_a_date_word_have_the_dates_from_the_fourth() {
+        let mut session = kinou();
+        session.set_today(Date::new(2026, 12, 30));
+        let response = next(&mut session);
+        assert_eq!(
+            rows(&response),
+            [
+                ("昨日", ""),
+                ("機能", ""),
+                ("帰納", ""),
+                ("2026/12/29", "昨日の日付"),
+                ("2026-12-29", "昨日の日付"),
+                ("2026年12月29日", "昨日の日付"),
+                ("きのう", "ひらがな"),
+                ("キノウ", "カタカナ")
+            ]
+        );
+        assert_eq!(response.candidate, 1);
+        // 日付の候補を選んで確定する。
+        next(&mut session);
+        assert_eq!(next(&mut session).preedit, "2026/12/29");
+        assert_eq!(press(&mut session, Key::Enter), committed("2026/12/29"));
+    }
+
+    #[test]
+    fn candidates_without_today_have_no_dates() {
+        let mut session = kinou();
+        session.set_today(None);
+        assert_eq!(next(&mut session), listed(&KINOU, 1));
+    }
+
+    #[test]
+    fn candidates_use_the_date_set_before_the_list_is_made() {
+        let mut session = kinou();
+        session.set_today(Date::new(2026, 12, 30));
+        next(&mut session);
+        // 一覧を作った後に日付が変わっても、表示している一覧は変えない。
+        session.set_today(Date::new(2026, 12, 31));
+        assert_eq!(rows(&next(&mut session))[3].0, "2026/12/29");
+    }
+
+    #[test]
+    fn candidates_of_a_segment_with_a_particle_have_no_dates() {
+        let mut session = typed("kinouno");
+        session.set_today(Date::new(2026, 12, 30));
+        let mut model = words(&[("きのう", "昨日")]);
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(
+            rows(&response),
+            [
+                ("昨日の", ""),
+                ("きのうの", "ひらがな"),
+                ("キノウノ", "カタカナ")
+            ]
+        );
     }
 
     #[test]
@@ -1397,13 +1593,52 @@ mod tests {
 
     #[test]
     fn reading_with_one_candidate_lists_only_that_candidate() {
-        let mut session = typed("100");
+        let mut session = typed("!");
         let mut model = kinou_model();
         let mut space = || session.handle_key(KeyEvent::plain(Key::Space), &mut model);
-        assert_eq!(space(), converted("100"));
-        assert_eq!(space(), listed(&["100"], 0));
-        assert_eq!(space(), listed(&["100"], 0));
+        assert_eq!(space(), converted("！"));
+        assert_eq!(space(), listed(&["！"], 0));
+        assert_eq!(space(), listed(&["！"], 0));
         assert!(model.list_calls.is_empty());
+    }
+
+    #[test]
+    fn converted_number_lists_the_fullwidth_surface_as_the_last_candidate() {
+        let mut session = typed("3.5");
+        let mut model = kinou_model();
+        let mut space = || session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(space(), converted("3.5"));
+        let second = space();
+        assert_eq!(rows(&second), [("3.5", ""), ("３．５", "全角")]);
+        assert_eq!(second.preedit, "３．５");
+        assert_eq!(second.candidate, 1);
+        // 末尾の候補の次は、先頭の候補である。
+        assert_eq!(space().preedit, "3.5");
+        assert_eq!(space().preedit, "３．５");
+        // かなの無い読みは、model に渡さない。
+        assert!(model.list_calls.is_empty());
+        assert_eq!(press(&mut session, Key::Enter), committed("３．５"));
+    }
+
+    #[test]
+    fn fullwidth_candidate_is_one_shifted_space_away_from_the_first() {
+        let mut session = typed("100enn");
+        let mut model = words(&[("えん", "円")]).listing(&["100円", "百円"]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("100円")
+        );
+        let last = session.handle_key(with(Key::Space, |m| m.shift = true), &mut model);
+        assert_eq!(
+            rows(&last),
+            [
+                ("100円", ""),
+                ("100えん", ""),
+                ("100エン", ""),
+                ("１００円", "全角")
+            ]
+        );
+        assert_eq!(last.preedit, "１００円");
     }
 
     #[test]
@@ -1650,7 +1885,7 @@ mod tests {
                         .skip(selected.start)
                         .take(selected.len())
                         .collect();
-                    prop_assert_eq!(&response.candidates[response.candidate], &shown);
+                    prop_assert_eq!(&response.candidates[response.candidate].surface, &shown);
                     for (index, candidate) in response.candidates.iter().enumerate() {
                         prop_assert!(!response.candidates[..index].contains(candidate));
                     }
@@ -1735,7 +1970,7 @@ mod tests {
                 prop_assert!(response.selected.is_some());
             }
             // model に渡す読みは、打った読みの一部である。
-            let whole = session.composition.committed();
+            let whole = session.composition.reading();
             for (_, part) in &model.calls[read_before..] {
                 prop_assert!(!part.is_empty());
                 prop_assert!(whole.contains(part.as_str()));
@@ -1752,6 +1987,37 @@ mod tests {
             prop_assert_eq!(joined, whole);
             // 変換を取り消すと、変換する前の表示に戻る。
             prop_assert_eq!(press(&mut session, Key::Escape), reading);
+        }
+
+        #[test]
+        fn date_candidates_are_selected_and_committed_like_other_candidates(
+            keys in "(kyou|asita|asu|kinou|ototoi|asatte)",
+            presses in 1usize..14,
+            day in 0i32..800,
+        ) {
+            let today = Date::new(2026, 12, 30).map(|date| date.add_days(day));
+            let mut session = typed(&keys);
+            session.set_today(today);
+            let mut model = katakana().listing(&["一", "二"]);
+            let mut response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+            for _ in 0..presses {
+                response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+                // 表示されている表記は、選ばれている候補である。
+                prop_assert_eq!(&response.candidates[response.candidate].surface, &response.preedit);
+                prop_assert_eq!(response.selected.clone(), Some(0..response.preedit.chars().count()));
+            }
+            // 日付の候補は 3 個で、同じ候補は並ばない。
+            let dates = response
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.description.ends_with("の日付"))
+                .count();
+            prop_assert_eq!(dates, 3);
+            for (index, candidate) in response.candidates.iter().enumerate() {
+                prop_assert!(!response.candidates[..index].contains(candidate));
+            }
+            let shown = response.preedit.clone();
+            prop_assert_eq!(press(&mut session, Key::Enter), committed(&shown));
         }
 
         #[test]

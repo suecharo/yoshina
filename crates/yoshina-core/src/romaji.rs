@@ -232,6 +232,16 @@ pub fn to_fullwidth(c: char) -> char {
     }
 }
 
+/// 全角の英字を、半角の英字にする。ほかの文字は変えない。
+pub fn letters_to_halfwidth(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            'ａ'..='ｚ' | 'Ａ'..='Ｚ' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
 /// ひらがなになる前の英字 `pending` の後ろに、打った文字 `input` を足す。
 ///
 /// 決まった文字と、ひらがなになる前の英字を返す。表に無い英字と記号は、全角の文字に決まる。数字は、半角のまま決まる。
@@ -395,6 +405,32 @@ mod tests {
         assert_eq!(finish("ny"), "んｙ");
         assert_eq!(finish("ww"), "っｗ");
         assert_eq!(finish("t'"), "ｔ’");
+    }
+
+    #[test]
+    fn letters_to_halfwidth_changes_only_fullwidth_letters() {
+        assert_eq!(letters_to_halfwidth("5ｋｇ"), "5kg");
+        assert_eq!(letters_to_halfwidth("ａｚＡＺ"), "azAZ");
+        assert_eq!(letters_to_halfwidth("ｋｍはしる"), "kmはしる");
+        for text in [
+            "",
+            "きょう",
+            "100％",
+            "（１）！？",
+            "PCを",
+            "3.5",
+            "、。ー・",
+        ] {
+            assert_eq!(letters_to_halfwidth(text), text);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn letters_to_halfwidth_is_the_inverse_of_to_fullwidth_for_letters(text in "[a-zA-Z]{0,20}") {
+            let fullwidth: String = text.chars().map(to_fullwidth).collect();
+            prop_assert_eq!(letters_to_halfwidth(&fullwidth), text);
+        }
     }
 
     #[test]

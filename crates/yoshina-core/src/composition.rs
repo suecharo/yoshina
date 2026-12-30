@@ -1,6 +1,7 @@
 //! 入力中の読みと cursor。
 
 use crate::romaji;
+use crate::symbol::{halfwidth_beside_digits, shown_after_digits, to_fullwidth_digit};
 
 /// 読みの中の 1 文字。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,17 @@ enum Mode {
     Halfwidth,
 }
 
+/// 入力中に表示する文字にする。ローマ字として打った数字を全角にして、数字のすぐ右の記号を替える。
+///
+/// `typed` は、文字と、半角のまま入れた文字かの組である。
+fn shown(typed: &[(char, bool)]) -> String {
+    let text: String = typed
+        .iter()
+        .map(|&(c, halfwidth)| if halfwidth { c } else { to_fullwidth_digit(c) })
+        .collect();
+    shown_after_digits(&text)
+}
+
 /// 入力中の読みと cursor。
 #[derive(Debug, Clone, Default)]
 pub struct Composition {
@@ -43,15 +55,9 @@ impl Composition {
         self.cells.is_empty()
     }
 
-    /// 表示する文字。ひらがなになる前の英字は、全角の文字にする。
+    /// 表示する文字。ひらがなになる前の英字と、ローマ字として打った数字は、全角の文字にする。
     pub fn text(&self) -> String {
-        self.cells
-            .iter()
-            .map(|cell| match *cell {
-                Cell::Fixed(c) | Cell::Halfwidth(c) => c,
-                Cell::Pending(c) => romaji::to_fullwidth(c),
-            })
-            .collect()
+        shown(&self.typed(false))
     }
 
     /// cursor の位置。`text` の先頭から数えた文字の数である。
@@ -59,22 +65,44 @@ impl Composition {
         self.cursor
     }
 
-    /// 確定する文字。ひらがなになる前の英字は、続きが打たれないものとして決める。
+    /// 変換せずに確定する文字。`text` と同じ文字で、ひらがなになる前の英字だけを、続きが打たれないものとして決める。
     pub fn committed(&self) -> String {
-        let mut text = String::new();
+        shown(&self.typed(true))
+    }
+
+    /// 変換に渡す読み。数字、数字の一部になる記号、ひらがなにならなかった英字を、半角にする。
+    pub fn reading(&self) -> String {
+        let text: String = self.typed(true).iter().map(|&(c, _)| c).collect();
+        romaji::letters_to_halfwidth(&halfwidth_beside_digits(&text))
+    }
+
+    /// 読みの文字と、半角のまま入れた文字かの組を並べる。数字は、どちらも半角の文字で持つ。
+    ///
+    /// `finish` が真のときは、ひらがなになる前の英字を、続きが打たれないものとして決める。
+    /// 偽のときは、全角の英字にする。
+    fn typed(&self, finish: bool) -> Vec<(char, bool)> {
+        let mut typed = Vec::with_capacity(self.cells.len());
         let mut pending = String::new();
+        let flush = |pending: &mut String, typed: &mut Vec<(char, bool)>| {
+            typed.extend(romaji::finish(pending).chars().map(|c| (c, false)));
+            pending.clear();
+        };
         for cell in &self.cells {
             match *cell {
-                Cell::Pending(c) => pending.push(c),
-                Cell::Fixed(c) | Cell::Halfwidth(c) => {
-                    text.push_str(&romaji::finish(&pending));
-                    pending.clear();
-                    text.push(c);
+                Cell::Pending(c) if finish => pending.push(c),
+                Cell::Pending(c) => typed.push((romaji::to_fullwidth(c), false)),
+                Cell::Fixed(c) => {
+                    flush(&mut pending, &mut typed);
+                    typed.push((c, false));
+                }
+                Cell::Halfwidth(c) => {
+                    flush(&mut pending, &mut typed);
+                    typed.push((c, true));
                 }
             }
         }
-        text.push_str(&romaji::finish(&pending));
-        text
+        flush(&mut pending, &mut typed);
+        typed
     }
 
     /// 英字、数字、記号の 1 文字を、cursor の位置に入れる。ほかの文字は入れない。
@@ -225,7 +253,7 @@ mod tests {
         assert_eq!(view(&composition), "き|か");
         composition.move_right();
         type_keys(&mut composition, "1,");
-        assert_eq!(view(&composition), "きか1、|");
+        assert_eq!(view(&composition), "きか１，|");
     }
 
     #[test]
@@ -329,6 +357,123 @@ mod tests {
         assert_eq!(view(&typed("(A)")), "（A)|");
         assert_eq!(view(&typed("t'")), "ｔ’|");
         assert_eq!(typed("t'").committed(), "ｔ’");
+    }
+
+    #[test]
+    fn insert_digits_and_marks_are_shown_fullwidth() {
+        for (keys, shown) in [
+            ("3.5", "３．５"),
+            ("5,000", "５，０００"),
+            ("10:30", "１０：３０"),
+            ("2026/12/29", "２０２６・１２・２９"),
+            ("090-1234-5678", "０９０−１２３４−５６７８"),
+            ("100%", "１００％"),
+            ("1+1=2", "１＋１＝２"),
+            ("-5do", "ー５ど"),
+            ("goukeiha3.", "ごうけいは３．"),
+            ("2,3nichi", "２，３にち"),
+            ("(1)", "（１）"),
+            ("ra-menn", "らーめん"),
+            ("a/b", "あ・ｂ"),
+        ] {
+            let composition = typed(keys);
+            assert_eq!(view(&composition), format!("{shown}|"), "{keys}");
+            // 変換せずに確定する文字は、表示のとおりである。
+            assert_eq!(composition.committed(), shown, "{keys}");
+        }
+    }
+
+    #[test]
+    fn reading_has_halfwidth_digits_and_the_marks_inside_numbers() {
+        for (keys, reading) in [
+            ("3.5", "3.5"),
+            ("5,000", "5,000"),
+            ("10:30", "10:30"),
+            ("2026/12/29", "2026/12/29"),
+            ("090-1234-5678", "090-1234-5678"),
+            ("100%", "100%"),
+            ("1+1=2", "1+1=2"),
+            ("-5do", "-5ど"),
+            ("yaku3.5bai", "やく3.5ばい"),
+            ("100enn", "100えん"),
+        ] {
+            assert_eq!(typed(keys).reading(), reading, "{keys}");
+        }
+    }
+
+    #[test]
+    fn reading_keeps_the_marks_outside_numbers_fullwidth() {
+        for (keys, reading) in [
+            ("goukeiha3.", "ごうけいは3。"),
+            ("2,3nichi", "2、3にち"),
+            ("1,2,3", "1、2、3"),
+            ("(1)", "（1）"),
+            ("ra-menn", "らーめん"),
+            ("sugoi!", "すごい！"),
+        ] {
+            assert_eq!(typed(keys).reading(), reading, "{keys}");
+        }
+    }
+
+    #[test]
+    fn reading_has_halfwidth_letters() {
+        assert_eq!(typed("5kg").reading(), "5kg");
+        assert_eq!(typed("a/b").reading(), "あ・b");
+        // 末尾の「n」は「ん」になる。
+        assert_eq!(typed("kank").reading(), "かんk");
+        assert_eq!(typed("3.5man").reading(), "3.5まん");
+        assert_eq!(typed("PCwokau").reading(), "PCをかう");
+    }
+
+    #[test]
+    fn shown_marks_do_not_change_when_the_next_character_is_typed() {
+        let mut composition = typed("3.");
+        assert_eq!(view(&composition), "３．|");
+        assert_eq!(composition.committed(), "３．");
+        composition.insert('5');
+        assert_eq!(view(&composition), "３．５|");
+
+        assert_eq!(view(&typed("5,00")), "５，００|");
+        assert_eq!(view(&typed("5,000")), "５，０００|");
+        assert_eq!(view(&typed("5,0000")), "５，００００|");
+        assert_eq!(view(&typed("-")), "ー|");
+        assert_eq!(view(&typed("-5")), "ー５|");
+    }
+
+    #[test]
+    fn shown_mark_follows_the_character_on_its_left() {
+        let mut composition = typed("35");
+        composition.move_left();
+        composition.insert('.');
+        assert_eq!(view(&composition), "３．|５");
+        composition.insert('1');
+        assert_eq!(view(&composition), "３．１|５");
+        // 左の数字を消すと、数字のすぐ右でなくなる。
+        let mut composition = typed("a3.");
+        composition.move_left();
+        composition.backspace();
+        assert_eq!(view(&composition), "あ|。");
+    }
+
+    #[test]
+    fn committed_trailing_n_keeps_the_shown_digits_and_marks() {
+        let composition = typed("3.5man");
+        assert_eq!(view(&composition), "３．５まｎ|");
+        assert_eq!(composition.committed(), "３．５まん");
+    }
+
+    #[test]
+    fn digits_typed_after_an_uppercase_letter_stay_halfwidth() {
+        for keys in ["A4.", "USB3.0", "Wi-Fi6"] {
+            let composition = typed(keys);
+            assert_eq!(view(&composition), format!("{keys}|"));
+            assert_eq!(composition.committed(), keys);
+            assert_eq!(composition.reading(), keys);
+        }
+        // ローマ字に戻った後の数字は、全角で表示する。
+        let composition = typed("PCwo2,");
+        assert_eq!(view(&composition), "PCを２，|");
+        assert_eq!(composition.reading(), "PCを2、");
     }
 
     #[test]
@@ -486,15 +631,52 @@ mod tests {
         }
 
         #[test]
-        fn without_uppercase_letters_only_digits_stay_halfwidth(
+        fn without_uppercase_letters_nothing_shown_is_halfwidth(
             operations in proptest::collection::vec(operation("[!-@\\[-~]"), 0..60)
         ) {
             let mut composition = Composition::new();
             for operation in &operations {
                 apply(&mut composition, operation);
-                let halfwidth = |c: char| c.is_ascii_graphic() && !c.is_ascii_digit();
-                prop_assert!(!composition.text().chars().any(halfwidth));
-                prop_assert!(!composition.committed().chars().any(halfwidth));
+                prop_assert!(!composition.text().chars().any(|c| c.is_ascii_graphic()));
+                prop_assert!(!composition.committed().chars().any(|c| c.is_ascii_graphic()));
+            }
+        }
+
+        #[test]
+        fn without_uppercase_letters_reading_has_halfwidth_digits_letters_and_marks_beside_digits(
+            operations in proptest::collection::vec(operation("[!-@\\[-~]"), 0..60)
+        ) {
+            let mut composition = Composition::new();
+            for operation in &operations {
+                apply(&mut composition, operation);
+            }
+            let reading = composition.reading();
+            let chars: Vec<char> = reading.chars().collect();
+            prop_assert_eq!(chars.len(), composition.text().chars().count());
+            for (index, &c) in chars.iter().enumerate() {
+                if !c.is_ascii_graphic() || c.is_ascii_digit() || c.is_ascii_lowercase() {
+                    continue;
+                }
+                prop_assert!(".,:/-%+=*".contains(c), "{}", reading);
+                let left = index > 0 && chars[index - 1].is_ascii_digit();
+                let right = chars.get(index + 1).is_some_and(char::is_ascii_digit);
+                prop_assert!(left || right, "{}", reading);
+            }
+            // 全角の数字と、全角の英字は、読みに残らない。
+            prop_assert!(!chars.iter().any(|c| matches!(c, '０'..='９' | 'ａ'..='ｚ')));
+        }
+
+        #[test]
+        fn typing_digits_and_marks_at_the_end_keeps_the_shown_text(keys in "[0-9.,:/%+=*()-]{0,30}") {
+            let mut composition = Composition::new();
+            let mut before = String::new();
+            for c in keys.chars() {
+                composition.insert(c);
+                let shown = composition.text();
+                // 続けて打った文字は、表示してある文字を変えない。
+                prop_assert!(shown.starts_with(&before), "{} -> {}", before, shown);
+                prop_assert_eq!(composition.committed(), shown.clone());
+                before = shown;
             }
         }
 

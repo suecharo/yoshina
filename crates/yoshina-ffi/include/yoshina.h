@@ -30,11 +30,19 @@ typedef struct {
     // 選ばれている文節が無いときは、長さが 0 である。
     uint32_t selected_start;
     uint32_t selected_length;
-    // 候補の一覧。候補を改行で区切る。一覧を表示しないときは空である。
+    // 候補の一覧。候補を改行で区切る。説明がある候補は、表記と説明を tab で区切る。
+    // 一覧を表示しないときは空である。
     const char *candidates;
     // candidates の中の、選ばれている候補の位置。先頭が 0 である。
     uint32_t candidate;
 } YoshinaResponse;
+
+// 西暦の日付。
+typedef struct {
+    int32_t year;
+    uint32_t month;
+    uint32_t day;
+} YoshinaDate;
 
 // model を、model を置く dir から読み込む。yoshina_model_free で消す。
 // 読み込めないときは、NULL を返して、理由を error に書く。error には、error_size byte まで書く。
@@ -50,9 +58,10 @@ void yoshina_session_free(YoshinaSession *session);
 // model が NULL のときは、読みをそのまま表記にする。同じ model を、2 つの thread から同時に渡さない。
 // key_code は NSEvent の keyCode、text は NSEvent の characters（UTF-8）、
 // modifiers は NSEvent の modifierFlags の値である。
+// today は今日の日付で、日付の候補に使う。暦に無い日付のときは、日付の候補を作らない。
 YoshinaResponse yoshina_session_handle_key(
     YoshinaSession *session, YoshinaModel *model, uint16_t key_code, const char *text,
-    uint32_t modifiers);
+    uint32_t modifiers, YoshinaDate today);
 
 // 表示されている文字を確定して、直前の文を空にする。
 // 入力先が変わるときと、入力ソースが切り替わるときに呼ぶ。

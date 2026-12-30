@@ -78,14 +78,15 @@ target/release/yoshina convert きょうとではたらく
 target/release/yoshina convert --context 新しい画面に追加する きのう
 target/release/yoshina convert 1000000えんをはらう
 target/release/yoshina convert --candidates 8 きのう
+target/release/yoshina convert --candidates 8 --today 2026-12-30 きのう
 target/release/yoshina convert --segments あたらしいきかくのしりょう
 ```
 
-`--candidates` を付けると、候補の一覧も表示する。数は、変換の本体が model に作らせる候補の数である。
+`--candidates` を付けると、候補の一覧も表示する。数は、変換の本体が model に作らせる候補の数である。説明がある候補は、表記と説明を tab で区切って表示する。`--today` を付けると、その日を今日として、日付の候補も並べる。
 
 `--segments` を付けると、文節ごとに、表記と読みを表示する。model を使わずに、読みと表記の組を文節に分けるときは、`yoshina segments` に標準入力で渡す。1 行が 1 件で、読みと表記を tab で区切る。
 
-`yoshina convert` は、Mac に入れた yoshina が space で変換するときと、同じ方法で変換する。
+`yoshina convert` は、Mac に入れた yoshina が space で変換するときと、同じ方法で変換する。読みは、変換の本体が半角にした後の文字で渡す（数字、数字の一部になる記号、ひらがなにならなかった英字は半角）。
 
 ## 変換の精度を測る
 

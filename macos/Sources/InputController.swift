@@ -38,10 +38,19 @@ final class YoshinaInputController: IMKInputController {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue
         let response = (event.characters ?? "").withCString { text in
             yoshina_session_handle_key(
-                session, Engine.model, event.keyCode, text, UInt32(truncatingIfNeeded: modifiers))
+                session, Engine.model, event.keyCode, text, UInt32(truncatingIfNeeded: modifiers), Self.today())
         }
         apply(response, to: client)
         return response.handled
+    }
+
+    /// 今日の日付。変換の本体が、日付の候補に使う。
+    ///
+    /// 変換の本体は西暦で日付の候補を作るので、Mac の暦の設定に依らず、西暦で求める。
+    private static func today() -> YoshinaDate {
+        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
+        return YoshinaDate(
+            year: Int32(parts.year ?? 0), month: UInt32(parts.month ?? 0), day: UInt32(parts.day ?? 0))
     }
 
     /// 入力先の app が確定を求めるときに、macOS が呼ぶ。
@@ -89,7 +98,11 @@ final class YoshinaInputController: IMKInputController {
 
     /// 候補の一覧を、選ばれている文節の下に表示する。候補が無いときは、一覧を消す。
     private func showCandidates(_ response: YoshinaResponse, in client: any IMKTextInput) {
-        let candidates = String(cString: response.candidates).split(separator: "\n").map(String.init)
+        // 1 行が 1 つの候補で、説明がある候補は、表記と説明を tab で区切ってある。
+        let candidates = String(cString: response.candidates).split(separator: "\n").map { line in
+            let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            return Candidate(surface: String(parts[0]), description: parts.count > 1 ? String(parts[1]) : "")
+        }
         guard !candidates.isEmpty else {
             CandidateWindow.shared.hide()
             return

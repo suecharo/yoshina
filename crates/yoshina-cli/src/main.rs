@@ -6,16 +6,19 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Deserialize;
+use yoshina_core::candidate::candidate_list;
 use yoshina_core::convert::{candidates, convert};
+use yoshina_core::date::Date;
 use yoshina_core::segment::segments;
 use yoshina_zenz::Zenz;
 
 const USAGE: &str = "\
 使い方:
-  yoshina [--model <GGUF の file>] convert [--context <直前の文>] [--segments] [--candidates <数>] <読み>
+  yoshina [--model <GGUF の file>] convert [--context <直前の文>] [--segments] [--candidates <数>] [--today <YYYY-MM-DD>] <読み>
       読みを、Mac に入れた yoshina と同じ方法で変換して、表記を表示する。
       --segments を付けると、文節ごとに、表記と読みを tab で区切って表示する。
-      --candidates を付けると、候補の一覧を表示する。数は、model に作らせる候補の数である。
+      --candidates を付けると、候補の一覧を表示する。数は、model に作らせる候補の数である。説明がある候補は、表記と説明を tab で区切って表示する。
+      --today を付けると、その日を今日として、日付の候補も並べる。
   yoshina segments
       標準入力の 1 行を 1 件として読み、読みと表記を文節に分ける。model は使わない。
       1 行は、読みと表記を tab で区切る。1 件ごとに、文節の読みと表記を、tab で区切って 1 行に並べる。
@@ -60,6 +63,18 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Str
     }
 }
 
+/// `YYYY-MM-DD` の形の日付を読む。
+fn parse_date(text: &str) -> Option<Date> {
+    let mut parts = text.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let day = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Date::new(year, month, day)
+}
+
 /// `name` の flag を `args` から取り除いて、あったかを返す。
 fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
     match args.iter().position(|arg| arg == name) {
@@ -84,6 +99,13 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let context = take_option(&mut rest, "--context")?.unwrap_or_default();
             let show_segments = take_flag(&mut rest, "--segments");
             let count = take_count(&mut rest)?;
+            let today = match take_option(&mut rest, "--today")? {
+                Some(text) => Some(
+                    parse_date(&text)
+                        .ok_or_else(|| format!("--today の値が日付でない: {text}\n\n{USAGE}"))?,
+                ),
+                None => None,
+            };
             let [reading] = rest.as_slice() else {
                 return Err(USAGE.to_owned());
             };
@@ -100,10 +122,14 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             }
             if let Some(count) = count {
                 let started = Instant::now();
-                let list = candidates(&mut zenz, &context, reading, &surface, count);
+                let list = candidate_list(&mut zenz, &context, reading, &surface, count, today);
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 for candidate in &list[1..] {
-                    println!("{candidate}");
+                    if candidate.description.is_empty() {
+                        println!("{}", candidate.surface);
+                    } else {
+                        println!("{}\t{}", candidate.surface, candidate.description);
+                    }
                 }
                 eprintln!("候補の一覧: {elapsed:.1} ms");
             }

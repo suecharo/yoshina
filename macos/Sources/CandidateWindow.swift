@@ -1,16 +1,27 @@
 import Cocoa
 
+/// 候補の一覧の 1 つの候補。
+struct Candidate {
+    /// 表記。
+    let surface: String
+    /// 表記の右に描く説明。説明が無いときは空である。
+    let description: String
+}
+
 /// 候補の一覧を描く view。
 ///
-/// 変換の本体が返した候補と、選ばれている候補の位置を描く。key と mouse の操作は受け取らない。
+/// 変換の本体が返した候補と説明と、選ばれている候補の位置を描く。key と mouse の操作は受け取らない。
 final class CandidateListView: NSView {
     private static let font = NSFont.systemFont(ofSize: 16)
+    private static let descriptionFont = NSFont.systemFont(ofSize: 12)
+    /// 表記と説明の間の幅。
+    private static let descriptionGap: CGFloat = 16
     private static let horizontalPadding: CGFloat = 12
     private static let verticalPadding: CGFloat = 4
     private static let rowPadding: CGFloat = 3
     private static let cornerRadius: CGFloat = 7
 
-    private var candidates: [String] = []
+    private var candidates: [Candidate] = []
     private var selected = 0
 
     override var isFlipped: Bool { true }
@@ -20,15 +31,22 @@ final class CandidateListView: NSView {
     }
 
     /// 候補を設定して、view の大きさを返す。
-    func update(candidates: [String], selected: Int) -> NSSize {
+    func update(candidates: [Candidate], selected: Int) -> NSSize {
         self.candidates = candidates
         self.selected = selected
-        let attributes: [NSAttributedString.Key: Any] = [.font: Self.font]
-        let widest = candidates.map { ($0 as NSString).size(withAttributes: attributes).width }.max() ?? 0
+        let widest = candidates.map { candidate -> CGFloat in
+            let surface = Self.width(of: candidate.surface, font: Self.font)
+            guard !candidate.description.isEmpty else { return surface }
+            return surface + Self.descriptionGap + Self.width(of: candidate.description, font: Self.descriptionFont)
+        }.max() ?? 0
         needsDisplay = true
         return NSSize(
             width: ceil(widest) + Self.horizontalPadding * 2,
             height: rowHeight * CGFloat(candidates.count) + Self.verticalPadding * 2)
+    }
+
+    private static func width(of text: String, font: NSFont) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: font]).width)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -43,15 +61,25 @@ final class CandidateListView: NSView {
             let row = NSRect(
                 x: 0, y: Self.verticalPadding + rowHeight * CGFloat(index), width: bounds.width, height: rowHeight)
             var color = NSColor.labelColor
+            var descriptionColor = NSColor.secondaryLabelColor
             if index == selected {
                 // window が key を受け取らないので、選ばれている行の色を、system に任せずに決める。
                 NSColor.controlAccentColor.setFill()
                 NSBezierPath(roundedRect: row.insetBy(dx: 4, dy: 0), xRadius: 4, yRadius: 4).fill()
                 color = NSColor.white
+                descriptionColor = NSColor.white.withAlphaComponent(0.8)
             }
-            (candidate as NSString).draw(
+            (candidate.surface as NSString).draw(
                 at: NSPoint(x: Self.horizontalPadding, y: row.minY + Self.rowPadding),
                 withAttributes: [.font: Self.font, .foregroundColor: color])
+            guard !candidate.description.isEmpty else { continue }
+            // 説明は、行の右端にそろえて、表記と同じ baseline に描く。
+            let width = Self.width(of: candidate.description, font: Self.descriptionFont)
+            (candidate.description as NSString).draw(
+                at: NSPoint(
+                    x: bounds.width - Self.horizontalPadding - width,
+                    y: row.minY + Self.rowPadding + Self.font.ascender - Self.descriptionFont.ascender),
+                withAttributes: [.font: Self.descriptionFont, .foregroundColor: descriptionColor])
         }
     }
 }
@@ -79,7 +107,7 @@ final class CandidateWindow {
     /// 候補の一覧を、入力先の文字の下に表示する。下に入らないときは、文字の上に表示する。
     ///
     /// `anchor` は、入力先の文字の、画面の上での位置である。
-    func show(candidates: [String], selected: Int, anchor: NSRect) {
+    func show(candidates: [Candidate], selected: Int, anchor: NSRect) {
         let size = list.update(candidates: candidates, selected: selected)
         let gap: CGFloat = 4
         var origin = NSPoint(x: anchor.minX, y: anchor.minY - gap - size.height)
