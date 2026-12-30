@@ -95,6 +95,17 @@ pub fn candidate_list(
     list
 }
 
+/// 打ったままの読みを、候補の一覧の末尾に足す。
+///
+/// `reading` は、打ち間違いを直した読みで、`typed` は、打ったままの読みである。
+/// わざと重ねた文字（「すっっごい」）を、候補から選べるようにするためである。
+/// 2 つが同じときと、打ったままの読みが一覧にあるときは、足さない。
+pub fn push_typed_reading(list: &mut Vec<Candidate>, reading: &str, typed: &str) {
+    if typed != reading && list.iter().all(|listed| listed.surface != typed) {
+        list.push(Candidate::new(typed));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +298,45 @@ mod tests {
             surfaces(&list),
             ["5kgの米", "5kgのこめ", "5kgノコメ", "５ｋｇの米"]
         );
+    }
+
+    #[test]
+    fn push_typed_reading_adds_the_typed_reading_at_the_end() {
+        let mut model = listing(&["凄い"]);
+        let mut list = candidate_list(&mut model, "", "すっごい", "すっごい", 8, None);
+        push_typed_reading(&mut list, "すっごい", "すっっごい");
+        assert_eq!(
+            surfaces(&list),
+            ["すっごい", "凄い", "スッゴイ", "すっっごい"]
+        );
+        assert_eq!(
+            descriptions(&list),
+            ["ひらがな", "", "カタカナ", "ひらがな"]
+        );
+
+        // 全角にした候補があるときは、全角にした候補の後ろに足す。
+        let mut model = listing(&[]);
+        let mut list = candidate_list(&mut model, "", "100えん", "100円", 8, None);
+        push_typed_reading(&mut list, "100えん", "100えんん");
+        assert_eq!(
+            surfaces(&list),
+            ["100円", "100えん", "100エン", "１００円", "100えんん"]
+        );
+    }
+
+    #[test]
+    fn push_typed_reading_adds_nothing_when_the_reading_is_as_typed() {
+        let mut model = listing(&["昨日", "機能"]);
+        let mut list = candidate_list(&mut model, "", "きのう", "昨日", 8, None);
+        let before = list.clone();
+        push_typed_reading(&mut list, "きのう", "きのう");
+        assert_eq!(list, before);
+        // 打ったままの読みが一覧にあるときは、足さない。
+        let mut model = listing(&["きょてんん"]);
+        let mut list = candidate_list(&mut model, "", "きょてん", "拠点", 8, None);
+        let before = list.clone();
+        push_typed_reading(&mut list, "きょてん", "きょてんん");
+        assert_eq!(list, before);
     }
 
     #[test]

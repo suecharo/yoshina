@@ -1228,6 +1228,52 @@ mod tests {
     }
 
     #[test]
+    fn model_converts_the_reading_without_repeated_n_and_small_tsu() {
+        let model = LoadedModel::new();
+        let convert = |keys: &str| Handle::new().convert(&model, keys).preedit;
+        // `n` か子音の key を 1 回多く打った読みは、打ち間違いの無い読みと同じ表記になる。
+        assert_eq!(convert("kyotennn"), "拠点");
+        assert_eq!(convert("kyotennnno"), "拠点の");
+        assert_eq!(convert("kakuninnnsite"), "確認して");
+        assert_eq!(convert("sannnnin"), "三人");
+        assert_eq!(convert("syopppu"), "ショップ");
+        // 「ん」が 1 個の読みは、後ろがあ行でも変えない。
+        assert_eq!(convert("gennin"), "原因");
+
+        // 候補の一覧のひらがなとカタカナは、直した読みである。末尾に、打ったままの読みが並ぶ。
+        let handle = Handle::new();
+        assert_eq!(handle.convert(&model, "kyotennn"), converted("拠点"));
+        let list = handle.key_with(model.0, KEY_SPACE, " ", 0).candidates;
+        assert!(list.contains(&"きょてん".to_owned()), "{list:?}");
+        assert_eq!(list.last().map(String::as_str), Some("きょてんん"));
+        assert_eq!(list.iter().filter(|one| one.contains("んん")).count(), 1);
+        // 変換を取り消すと、打ったままの読みに戻り、変換せずに確定できる。
+        assert_eq!(handle.key(KEY_ESCAPE, "\u{1b}", 0), shown("きょてんｎ", 5));
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("きょてんん"));
+    }
+
+    #[test]
+    fn model_lists_the_english_spelling_of_a_katakana_word() {
+        let model = LoadedModel::new();
+        // 変換した後に、もう 1 回 space を押したときの表記。
+        let second = |keys: &str| {
+            let handle = Handle::new();
+            handle.convert(&model, keys);
+            handle.key_with(model.0, KEY_SPACE, " ", 0).preedit
+        };
+        // model がつづりを誤る語も、表のつづりになる。
+        assert_eq!(second("komitto"), "commit");
+        assert_eq!(second("ma-ji"), "merge");
+        assert_eq!(second("depuroi"), "deploy");
+        assert_eq!(second("pasuwa-do"), "password");
+        assert_eq!(second("komittomesse-ji"), "commit message");
+        // つづりと、隣のかなの間に、空白が入る。
+        assert_eq!(second("komittomesse-jiwo"), "commit message を");
+        // カタカナの語が無い読みの一覧は、変わらない。
+        assert_eq!(second("kinou"), "きのう");
+    }
+
+    #[test]
     fn model_lists_the_candidates_of_the_selected_segment() {
         let model = LoadedModel::new();
         let handle = Handle::new();

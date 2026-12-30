@@ -2,13 +2,15 @@
 
 use std::ops::Range;
 
-use crate::candidate::{Candidate, candidate_list};
+use crate::candidate::{Candidate, candidate_list, push_typed_reading};
 use crate::composition::Composition;
 use crate::convert::{CANDIDATE_COUNT, convert};
 use crate::date::Date;
+use crate::english::add_english;
 use crate::key::{Key, KeyEvent};
 use crate::model::{Model, context_tail};
 use crate::segment::segments;
+use crate::typo::corrections;
 
 /// key を 1 つ処理した結果。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -66,15 +68,33 @@ struct Conversion {
     focus: usize,
     /// 候補の一覧を表示しているか。
     listing: bool,
+    /// 変換に使った読みの 1 文字ごとの、打ったままの読みの部分。
+    typed: Vec<String>,
 }
 
 impl Conversion {
     /// 読みと表記を文節に分けて、先頭の文節を選ぶ。
-    fn new(reading: &str, surface: &str) -> Self {
+    ///
+    /// `typed` は、`reading` の 1 文字ごとの、打ったままの読みの部分である。
+    fn new(reading: &str, surface: &str, typed: Vec<String>) -> Self {
         Conversion {
             segments: converted_segments(reading, surface),
             focus: 0,
             listing: false,
+            typed,
+        }
+    }
+
+    /// `index` の文節の読みになった、打ったままの読み。
+    ///
+    /// 文節の読みをつなぐと、変換に使った読みになるので、文節の位置は、左にある文節の読みの文字の数で決まる。
+    fn typed_reading(&self, index: usize) -> String {
+        let count = |segment: &ConvertedSegment| segment.reading.chars().count();
+        let start: usize = self.segments[..index].iter().map(count).sum();
+        let end = start + count(&self.segments[index]);
+        match self.typed.get(start..end) {
+            Some(parts) => parts.concat(),
+            None => self.segments[index].reading.clone(),
         }
     }
 
@@ -255,9 +275,13 @@ impl Session {
         match input {
             Input::Char(c) => self.composition.insert(c),
             Input::Space => {
-                let reading = self.composition.reading();
+                // 変換に使う読みだけを直す。変換を取り消すと、打ったままの読みに戻る。
+                let typed = self.composition.reading();
+                let pairs = corrections(&typed);
+                let reading: String = pairs.iter().map(|&(c, _)| c).collect();
+                let typed = pairs.iter().map(|&(_, part)| part.to_owned()).collect();
                 let surface = convert(model, context.as_str(), &reading);
-                self.conversion = Some(Conversion::new(&reading, &surface));
+                self.conversion = Some(Conversion::new(&reading, &surface, typed));
             }
             Input::Enter => {
                 commit = self.composition.committed();
@@ -322,6 +346,13 @@ impl Session {
             context.as_str(),
             conversion.surface_before(conversion.focus)
         );
+        let typed = conversion.typed_reading(conversion.focus);
+        // 同じ変換の中で、左と右にある表記。英語の候補に空白を入れるかを決める。
+        let before = conversion.surface_before(conversion.focus);
+        let after: String = conversion.segments[conversion.focus + 1..]
+            .iter()
+            .map(ConvertedSegment::surface)
+            .collect();
         let segment = &mut conversion.segments[conversion.focus];
         if !segment.listed {
             let first = segment.surface().to_owned();
@@ -333,6 +364,8 @@ impl Session {
                 CANDIDATE_COUNT,
                 today,
             );
+            add_english(&mut segment.candidates, &before, &after);
+            push_typed_reading(&mut segment.candidates, &segment.reading, &typed);
             segment.selected = 0;
             segment.listed = true;
         }
@@ -457,6 +490,7 @@ mod tests {
     use crate::key::Modifiers;
     use crate::model::testing::{Fake, replace_words};
     use crate::model::{CONTEXT_CHARS, ModelError, NoModel};
+    use crate::typo::corrected;
     use proptest::prelude::*;
 
     const SPECIAL_KEYS: [Key; 9] = [
@@ -800,6 +834,142 @@ mod tests {
             converted("カン")
         );
         assert_eq!(model.calls[0].1, "かん");
+    }
+
+    #[test]
+    fn space_converts_the_reading_without_repeated_n_and_small_tsu() {
+        for (keys, reading, surface) in [
+            ("kyotennn", "きょてん", "キョテン"),
+            ("kakuninnnsite", "かくにんして", "カクニンシテ"),
+            ("sannnnin", "さんにん", "サンニン"),
+            ("syopppu", "しょっぷ", "ショップ"),
+        ] {
+            let mut session = typed(keys);
+            let mut model = katakana();
+            assert_eq!(
+                session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+                converted(surface),
+                "{keys}"
+            );
+            assert_eq!(model.calls[0].1, reading, "{keys}");
+            assert_eq!(
+                press(&mut session, Key::Enter),
+                committed(surface),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_and_commit_keep_repeated_n_and_small_tsu() {
+        assert_eq!(
+            press(&mut typed("kyotennn"), Key::Enter),
+            committed("きょてんん")
+        );
+        assert_eq!(
+            press(&mut typed("sugggoi"), Key::Enter),
+            committed("すっっごい")
+        );
+        // 入力先が変わるときも、打ったままの読みを確定する。
+        assert_eq!(typed("kyotennn").commit(), committed("きょてんん"));
+    }
+
+    #[test]
+    fn escape_after_conversion_returns_to_the_reading_with_repeated_n() {
+        // 「きょてんの」の `n` を 1 回多く打つと、「きょてんんお」になる。
+        let mut session = typed("kyotennnno");
+        let shown_before = shown("きょてんんお", 6);
+        assert_eq!(press(&mut session, Key::Left), shown("きょてんんお", 5));
+        assert_eq!(press(&mut session, Key::Right), shown_before);
+        let mut model = katakana();
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("キョテンノ")
+        );
+        assert_eq!(press(&mut session, Key::Escape), shown_before);
+        // 入力中に戻った後に変換し直しても、同じ表記になる。
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("キョテンノ")
+        );
+    }
+
+    #[test]
+    fn segments_and_candidates_are_made_from_the_reading_without_repeated_n() {
+        let mut session = typed("kyotennnnosiryou");
+        let mut model =
+            words(&[("きょてん", "拠点"), ("しりょう", "資料")]).listing(&["拠点の", "挙点の"]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            segmented(&["拠点の", "資料"], 0)
+        );
+        // 候補の一覧のひらがなとカタカナは、直した読みである。末尾に、打ったままの読みが並ぶ。
+        let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(
+            rows(&response),
+            [
+                ("拠点の", ""),
+                ("挙点の", ""),
+                ("きょてんの", "ひらがな"),
+                ("キョテンノ", "カタカナ"),
+                ("きょてんんお", "ひらがな")
+            ]
+        );
+        assert_eq!(model.list_calls[0].1, "きょてんの");
+        // 直した所が無い文節の一覧には、打ったままの読みを足さない。
+        session.handle_key(KeyEvent::plain(Key::Right), &mut model);
+        let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(
+            rows(&response),
+            [
+                ("資料", ""),
+                ("拠点の", ""),
+                ("挙点の", ""),
+                ("しりょう", "ひらがな"),
+                ("シリョウ", "カタカナ")
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_reading_follows_the_segment_after_it_is_resized() {
+        let mut session = typed("kyotennnnosiryou");
+        let mut model = words(&[("きょてん", "拠点"), ("しりょう", "資料")]);
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        // 文節の長さは、直した読みの 1 文字ぶん変わる。
+        let response = session.handle_key(shifted(Key::Left), &mut model);
+        assert_eq!(response.preedit, "拠点の資料");
+        let read: Vec<&str> = model.calls.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(read, ["きょてんのしりょう", "きょてん", "のしりょう"]);
+        // 打ったままの読みは、文節の読みになった部分である。
+        let response = session.handle_key(shifted(Key::Space), &mut model);
+        assert_eq!(response.preedit, "きょてんんの資料");
+        // 「の」になった「お」も、打ったままの読みである。
+        session.handle_key(KeyEvent::plain(Key::Right), &mut model);
+        let response = session.handle_key(shifted(Key::Space), &mut model);
+        assert_eq!(response.preedit, "きょてんんお資料");
+    }
+
+    #[test]
+    fn shifted_space_after_conversion_selects_the_typed_reading() {
+        let mut session = typed("sugggoi");
+        let mut model = words(&[("すっごい", "凄い")]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("凄い")
+        );
+        let response = session.handle_key(shifted(Key::Space), &mut model);
+        assert_eq!(response.preedit, "すっっごい");
+        assert_eq!(
+            rows(&response),
+            [
+                ("凄い", ""),
+                ("すっごい", "ひらがな"),
+                ("スッゴイ", "カタカナ"),
+                ("すっっごい", "ひらがな")
+            ]
+        );
+        assert_eq!(press(&mut session, Key::Enter), committed("すっっごい"));
     }
 
     #[test]
@@ -1162,6 +1332,79 @@ mod tests {
                 ("キノウノ", "カタカナ")
             ]
         );
+    }
+
+    #[test]
+    fn candidates_of_a_katakana_word_have_the_english_spelling_second() {
+        let mut session = typed("komitto");
+        let mut model =
+            words(&[("こみっと", "コミット")]).listing(&["コミット", "Comit", "こみっと"]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            converted("コミット")
+        );
+        let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(response.preedit, "commit");
+        // model が作った、つづりの誤った候補は、同じ形の、表のつづりになる。
+        assert_eq!(
+            rows(&response),
+            [
+                ("コミット", "カタカナ"),
+                ("commit", ""),
+                ("Commit", ""),
+                ("こみっと", "ひらがな"),
+                ("COMMIT", "")
+            ]
+        );
+        assert_eq!(press(&mut session, Key::Enter), committed("commit"));
+    }
+
+    #[test]
+    fn english_candidates_have_spaces_next_to_the_other_segments() {
+        let mut session = typed("atarasiikomittowokaku");
+        let mut model = words(&[
+            ("あたらしい", "新しい"),
+            ("こみっと", "コミット"),
+            ("かく", "書く"),
+        ]);
+        assert_eq!(
+            session.handle_key(KeyEvent::plain(Key::Space), &mut model),
+            segmented(&["新しい", "コミットを", "書く"], 0)
+        );
+        session.handle_key(KeyEvent::plain(Key::Right), &mut model);
+        // 左の文節の「新しい」と、同じ文節の「を」の隣に、空白が入る。
+        let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(response.preedit, "新しい commit を書く");
+        assert_eq!(
+            rows(&response),
+            [
+                ("コミットを", ""),
+                (" commit を", ""),
+                ("commitを", ""),
+                ("こみっとを", "ひらがな"),
+                ("コミットヲ", "カタカナ"),
+                (" Commit を", ""),
+                (" COMMIT を", "")
+            ]
+        );
+        // 空白が入らない候補は、すぐ後ろにある。
+        let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(response.preedit, "新しいcommitを書く");
+        assert_eq!(
+            press(&mut session, Key::Enter),
+            committed("新しいcommitを書く")
+        );
+    }
+
+    #[test]
+    fn english_candidates_have_no_space_next_to_the_committed_text() {
+        // 直前の文との間には、空白を入れない。
+        let mut session = with_context();
+        type_keys(&mut session, "komitto");
+        let mut model = words(&[("こみっと", "コミット")]);
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(response.preedit, "commit");
     }
 
     #[test]
@@ -2132,13 +2375,13 @@ mod tests {
                 prop_assert_eq!(&response.commit, "");
                 prop_assert!(response.selected.is_some());
             }
-            // model に渡す読みは、打った読みの一部である。
-            let whole = session.session.composition.reading();
+            // model に渡す読みは、打った読みの余分な「ん」を消した読みの一部である。
+            let whole = corrected(&session.session.composition.reading());
             for (_, part) in &model.calls[read_before..] {
                 prop_assert!(!part.is_empty());
                 prop_assert!(whole.contains(part.as_str()));
             }
-            // 文節の読みをつなぐと、打った読みになる。
+            // 文節の読みをつなぐと、変換に使った読みになる。
             let joined: String = session.session.conversion
                 .as_ref()
                 .expect("変換中でない")

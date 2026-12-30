@@ -186,7 +186,7 @@ fn convert_long(model: &mut dyn Model, context: &str, reading: &str) -> String {
 }
 
 /// model が読みから作る文字（かなと漢字）か。数字、記号、英字は偽である。
-fn is_japanese(c: char) -> bool {
+pub(crate) fn is_japanese(c: char) -> bool {
     matches!(c,
         'ぁ'..='ゖ' | 'ゝ' | 'ゞ'
         | 'ァ'..='ヺ' | 'ー' | 'ヽ' | 'ヾ'

@@ -6,10 +6,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Deserialize;
-use yoshina_core::candidate::candidate_list;
+use yoshina_core::candidate::{candidate_list, push_typed_reading};
 use yoshina_core::convert::{candidates, convert};
 use yoshina_core::date::Date;
+use yoshina_core::english::add_english;
 use yoshina_core::segment::segments;
+use yoshina_core::typo::corrected;
 use yoshina_zenz::Zenz;
 
 const USAGE: &str = "\
@@ -109,6 +111,9 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             let [reading] = rest.as_slice() else {
                 return Err(USAGE.to_owned());
             };
+            // Mac に入れた yoshina は、変換の前に、打ち間違いの読みを直す。
+            let typed = reading;
+            let reading = &corrected(typed);
             let mut zenz = load()?;
             let started = Instant::now();
             let surface = convert(&mut zenz, &context, reading);
@@ -122,7 +127,9 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             }
             if let Some(count) = count {
                 let started = Instant::now();
-                let list = candidate_list(&mut zenz, &context, reading, &surface, count, today);
+                let mut list = candidate_list(&mut zenz, &context, reading, &surface, count, today);
+                add_english(&mut list, "", "");
+                push_typed_reading(&mut list, reading, typed);
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 for candidate in &list[1..] {
                     if candidate.description.is_empty() {
@@ -261,8 +268,10 @@ fn evaluate(
     let mut ranks: Vec<usize> = Vec::new();
     let mut lengths = Vec::with_capacity(total);
     for item in &items {
+        // Mac に入れた yoshina は、変換の前に、打ち間違いの読みを直す。
+        let reading = corrected(&item.reading);
         let started = Instant::now();
-        let surface = convert(zenz, &item.context, &item.reading);
+        let surface = convert(zenz, &item.context, &reading);
         times.push(started.elapsed().as_secs_f64() * 1000.0);
         if item.expected.contains(&surface) {
             matched += 1;
@@ -272,7 +281,7 @@ fn evaluate(
         }
         if let Some(count) = count {
             let started = Instant::now();
-            let list = candidates(zenz, &item.context, &item.reading, &surface, count);
+            let list = candidates(zenz, &item.context, &reading, &surface, count);
             list_times.push(started.elapsed().as_secs_f64() * 1000.0);
             lengths.push(list.len() as f64);
             if let Some(rank) = list

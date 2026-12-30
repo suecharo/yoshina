@@ -81,6 +81,17 @@ swiftc -O -o target/make_icon macos/icon/make_icon.swift -framework AppKit
 target/make_icon macos/Resources/icon.tiff
 ```
 
+## カタカナの語と英語のつづりの表を作り直す
+
+`crates/yoshina-core/data/english/` の `unidic.tsv` と `jmdict.tsv` は、`make.py` が作る。`make.py` は、UniDic を Python の package の `unidic-lite` から読み、JMdict を `scriptin/jmdict-simplified` の release にある `jmdict-eng-<版>.json` から読む。表の使い方は [conversion.md](conversion.md) の「英語の候補」にある。
+
+```bash
+uv run --no-project --with unidic-lite==1.0.8 python crates/yoshina-core/data/english/make.py <jmdict-eng の JSON>
+cargo test -p yoshina-core english
+```
+
+`yoshina.tsv` は、手で書く。2 つの辞書に無い語と、同じ読みのつづりの順番を足す。1 行に、カタカナの語と英語のつづりを tab で区切って書き、同じ語の行は、先に使うつづりを先に書く。
+
 ## 変換を試す
 
 ```bash
