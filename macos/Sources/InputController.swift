@@ -47,6 +47,10 @@ enum FrontApp {
 @objc(YoshinaInputController)
 final class YoshinaInputController: IMKInputController {
     private let session = yoshina_session_new()
+    #if YOSHINA_TRACE
+        /// 入力先に、下線付きの文字があるか。調査のときに、入力中の文字が無いときだけ、入力先に聞くために持つ。
+        private var composing = false
+    #endif
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
@@ -85,8 +89,17 @@ final class YoshinaInputController: IMKInputController {
             // 前の入力先が確定した文字が、直前の文に残らないようにするためである。
             FrontApp.changed = false
             yoshina_context_clear(Engine.context)
+            Probe.forget()
             Trace.log("clear-context")
         }
+        #if YOSHINA_TRACE
+            // 入力を始める key（空白のほかの、表示できる ASCII の文字）のときだけ聞く。
+            // 矢印や backspace を押し続けたときに、key ごとに入力先に聞かないためである。
+            let starts = event.characters?.unicodeScalars.first.map { (0x21...0x7e).contains($0.value) } ?? false
+            if !composing, starts, event.modifierFlags.intersection([.command, .control]).isEmpty {
+                Probe.ask(client)
+            }
+        #endif
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue
         let response = (event.characters ?? "").withCString { text in
             yoshina_session_handle_key(
@@ -129,7 +142,11 @@ final class YoshinaInputController: IMKInputController {
         let commit = String(cString: response.commit)
         if !commit.isEmpty {
             client.insertText(commit, replacementRange: unspecified)
+            Probe.didCommit(commit)
         }
+        #if YOSHINA_TRACE
+            composing = response.preedit.pointee != 0
+        #endif
         updatePreedit(response, in: client)
         showCandidates(response, in: client)
     }

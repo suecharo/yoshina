@@ -118,6 +118,56 @@ impl Matrix {
     }
 }
 
+/// IEEE 754 の半精度の値を f32 にする。
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let negative = bits & 0x8000 != 0;
+    let exponent = u32::from((bits >> 10) & 0x1f);
+    let fraction = u32::from(bits & 0x3ff);
+    let magnitude = match exponent {
+        // 0 と非正規化数。値は fraction × 2^-24 である。
+        0 => fraction as f32 * (1.0 / 16_777_216.0),
+        0x1f if fraction == 0 => f32::INFINITY,
+        0x1f => f32::NAN,
+        _ => f32::from_bits(((exponent + 112) << 23) | (fraction << 13)),
+    };
+    if negative { -magnitude } else { magnitude }
+}
+
+/// 一部の値だけを引いて使う表。
+///
+/// 半精度の値は、16 bit のまま持ち、引いた値だけを f32 にする。すべての値を f32 にして持つと、memory の使用量が 2 倍になる。
+pub enum Table {
+    F32(Vec<f32>),
+    /// IEEE 754 の半精度の値。
+    F16(Vec<u16>),
+}
+
+impl Table {
+    /// 値の数を返す。
+    pub fn len(&self) -> usize {
+        match self {
+            Table::F32(values) => values.len(),
+            Table::F16(values) => values.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `range` の値を f32 にして、`out` の末尾に足す。
+    ///
+    /// # Panics
+    ///
+    /// `range` が表の外にあるときに panic する。
+    pub fn extend_f32(&self, range: std::ops::Range<usize>, out: &mut Vec<f32>) {
+        match self {
+            Table::F32(values) => out.extend_from_slice(&values[range]),
+            Table::F16(values) => out.extend(values[range].iter().map(|&bits| f16_to_f32(bits))),
+        }
+    }
+}
+
 /// 列を、32 個ごとの倍率と、8 bit の整数にする。倍率は、32 個の中の絶対値の最大を 127 にする値である。
 fn quantize(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
     let mut values = Vec::with_capacity(x.len());
@@ -310,6 +360,26 @@ pub fn top_log_probs(logits: &[f32], count: usize) -> Vec<(usize, f64)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn table_reads_a_range_of_values_as_f32() {
+        // 0x3c00 は 1.0、0xc000 は -2.0、0x3800 は 0.5 である。
+        let half = Table::F16(vec![0x3c00, 0xc000, 0x3800, 0x0000]);
+        assert_eq!(half.len(), 4);
+        assert!(!half.is_empty());
+        let mut out = vec![9.0];
+        half.extend_f32(1..3, &mut out);
+        assert_eq!(out, [9.0, -2.0, 0.5]);
+        half.extend_f32(0..0, &mut out);
+        assert_eq!(out.len(), 3);
+
+        let plain = Table::F32(vec![1.5, -2.5, 3.5]);
+        assert_eq!(plain.len(), 3);
+        let mut out = Vec::new();
+        plain.extend_f32(0..3, &mut out);
+        assert_eq!(out, [1.5, -2.5, 3.5]);
+        assert!(Table::F16(Vec::new()).is_empty());
+    }
 
     #[test]
     fn top_log_probs_known_values() {

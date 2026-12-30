@@ -8,7 +8,7 @@
 //! - expert を持つ層は、FFN の重みを、複数の expert から 1 つ選ぶ
 
 use crate::gguf::{Gguf, GgufError, TensorInfo};
-use crate::linalg::{Matrix, argmax, dot, matvec, rms_scale, sigmoid, silu, softmax};
+use crate::linalg::{Matrix, Table, argmax, dot, matvec, rms_scale, sigmoid, silu, softmax};
 
 const ARCHITECTURE: &str = "zenz-hc4";
 /// residual の本数。
@@ -51,8 +51,8 @@ enum Ffn {
 }
 
 struct Engram {
-    /// 3 つの表。表ごとに、行の数は 2 の累乗である。
-    tables: [Vec<f32>; 3],
+    /// 3 つの表。表ごとに、行の数は 2 の累乗である。token ごとに、表ごとの 1 行だけを引く。
+    tables: [Table; 3],
     value: Vec<f32>,
     query: Vec<f32>,
     key: Vec<f32>,
@@ -103,6 +103,24 @@ impl State {
 
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
+    }
+
+    /// 先頭の `len` 個の token までを渡した状態を返す。`len` が token の数より大きいときは、全体を返す。
+    ///
+    /// token ごとの key と value は、その token より前の token だけで決まる。
+    /// 先頭の部分を取り出した状態は、そこで止めた状態と同じである。
+    pub fn prefix(&self, len: usize) -> State {
+        let len = len.min(self.tokens.len());
+        let cut = |layer: &Vec<f32>| {
+            // token ごとの値の数。
+            let width = layer.len().checked_div(self.tokens.len()).unwrap_or(0);
+            layer[..len * width].to_vec()
+        };
+        State {
+            tokens: self.tokens[..len].to_vec(),
+            keys: self.keys.iter().map(cut).collect(),
+            values: self.values.iter().map(cut).collect(),
+        }
     }
 }
 
@@ -225,7 +243,7 @@ impl Engram {
         let mut memory = Vec::with_capacity(ENGRAM_WIDTHS.iter().sum());
         for ((table, width), slot) in self.tables.iter().zip(ENGRAM_WIDTHS).zip(slots) {
             let start = slot as usize * width;
-            memory.extend_from_slice(&table[start..start + width]);
+            table.extend_f32(start..start + width, &mut memory);
         }
         let mut value = vec![0.0f32; hidden.len()];
         matvec(&self.value, &memory, &mut value);
@@ -326,7 +344,7 @@ impl Network {
             };
 
             let engram = if gguf.tensor_info(&name("engram_table2.weight")).is_some() {
-                let table = |order: usize| -> Result<Vec<f32>, GgufError> {
+                let table = |order: usize| -> Result<Table, GgufError> {
                     let tensor = name(&format!("engram_table{}.weight", order + 2));
                     let width = ENGRAM_WIDTHS[order];
                     match gguf.tensor_info(&tensor) {
@@ -336,7 +354,7 @@ impl Network {
                                 && dims[1].is_power_of_two()
                                 && u32::try_from(dims[1]).is_ok() =>
                         {
-                            gguf.tensor(&tensor, dims)
+                            gguf.table(&tensor, dims)
                         }
                         _ => format_error(format!("tensor {tensor} の形が合わない")),
                     }

@@ -15,7 +15,7 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 - macOS の IME の app は、前面の app が変わると、次の key を渡す前に、直前の文を空にする。入力ソースが切り替わっている間は、key が yoshina に届かないので、前面の app が変わったことを覚えておく
 - 変換の本体は、key を処理する関数の中で、変換を終えてから結果を返す。別の thread を使わない
 - 変換の本体は、macOS の API を呼ばない。日付の候補に使う今日の日付は、macOS の IME の app が、key と一緒に変換の本体に渡す
-- yoshina が読みと表記を書く file は、「学習の data」の file だけである。打った key、読み、表記を、log と、調査用の記録（[development.md](development.md) の「macOS が入力先を扱う順番を記録する」）に書かない。読みと表記には、人名のような、ほかの人に見せない語が入るためである
+- yoshina が読みと表記を書く file は、「学習の data」の file だけである。打った key、読み、表記、入力先の app が返した文字を、log と、調査用の記録（[development.md](development.md) の「入力先の動きを記録する」）に書かない。読みと表記と、入力先の文字には、人名のような、ほかの人に見せない語が入るためである
 
 ## 変換の本体の crate
 
@@ -43,6 +43,7 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 - model の計算は CPU で行う。zenz-v3.5-xsmall は model が小さく、Metal で計算すると CPU より遅い
 - model の file は、repo に入れない。`<model を置く dir>` に置く。`<model を置く dir>` の既定は `~/.local/share/yoshina/models` で、環境変数 `YOSHINA_MODEL_DIR` で変えられる
 - yoshina は、起動のときに model を 1 回読み込み、すべての入力先で同じ model を使う。model の file を読み込めないときは、yoshina は、読みをそのまま表記にする
+- 変換の本体は、model の重みを、file の中の形式のまま memory に持つ（8 bit の整数の行列と、16 bit の小数の表）。f32 に広げると、memory の使用量が約 2 倍になるためである。読み込むときは、tensor を 1 つずつ file から読む。file の全体を memory に持つと、起動のときの memory の使用量が、file の大きさだけ増えるためである
 
 ## 学習の data
 

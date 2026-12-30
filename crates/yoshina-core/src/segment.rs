@@ -36,8 +36,13 @@ const MAX_SPAN: usize = 8;
 
 /// 漢字 1 文字に当てる読みの文字数ごとの cost。漢字 1 文字の読みは、2 文字が最も多く、次に 1 文字が多い。
 const KANJI_COST: [u32; MAX_SPAN + 1] = [16, 1, 0, 4, 12, 16, 20, 24, 28];
-/// 読みと合わないかな、数字、英字に当てる読みの文字数ごとの cost。読みと合う文字に当てるほうを選ぶように、大きくしてある。
+/// 読みと合わない数字、英字に当てる読みの文字数ごとの cost。読みと合う文字に当てるほうを選ぶように、大きくしてある。
 const OTHER_COST: [u32; MAX_SPAN + 1] = [22, 22, 24, 26, 28, 30, 32, 34, 36];
+/// 読みと合わないかなに当てる読みの文字数ごとの cost。model は、かなを、読みの 1 文字と違うかなにすることがある。
+///
+/// 読みの 2 文字以上に当てる cost は、記号 3 つを読みに当てる cost より大きい。
+/// かなの両側の記号を、model がかなから作った記号として扱うためである（「○と×」の読みが「まるとばつ」のとき）。
+const KANA_COST: [u32; MAX_SPAN + 1] = [22, 22, 120, 122, 124, 126, 128, 130, 132];
 /// 読みに無い記号に当てる読みの文字数ごとの cost。model が足した記号は、読みのどの文字にも当たらない。
 ///
 /// 読みの 1 文字以上に当てる cost は、漢字 1 文字に 5 文字の読みを当てる cost より大きい。
@@ -47,6 +52,67 @@ const MARK_COST: [u32; MAX_SPAN + 1] = [20, 38, 38, 38, 38, 38, 38, 38, 38];
 const BAD_START_COST: u32 = 12;
 /// 漢字に、かなでない読みの文字（打った数字、記号、英字）を当てるときに、1 文字ごとに足す cost。
 const NOT_KANA_COST: u32 = 30;
+
+/// 読みが決まっている記号と、その読み。数字や語につないで使う、単位の記号である。
+///
+/// model がかなから作ったときに、読みの同じ並びに当てる。数字の隣で、model が足した記号と区別するためである。
+const MARK_READINGS: [(char, &str); 2] = [('%', "ぱーせんと"), ('％', "ぱーせんと")];
+/// model が、かなの代わりに出すことがある句読点。
+const PUNCTUATION: &str = "、。，．？！?!,.・…‥";
+
+/// 読みが決まっている記号の、読み。
+fn mark_reading(c: char) -> Option<&'static str> {
+    MARK_READINGS
+        .iter()
+        .find(|&&(mark, _)| mark == c)
+        .map(|&(_, reading)| reading)
+}
+
+/// `reading` が、`name` と同じ文字の並びか。
+fn reads(reading: &[char], name: &str) -> bool {
+    reading.iter().copied().eq(name.chars())
+}
+
+/// 絵文字か。絵で表示する文字と、左の文字を絵文字にする印である。
+fn is_emoji(c: char) -> bool {
+    matches!(c,
+        '\u{1f000}'..='\u{1faff}'
+        | '\u{fe0f}'
+        | '\u{20e3}'
+        | '\u{231a}'..='\u{231b}'
+        | '\u{23e9}'..='\u{23ec}'
+        | '\u{23f0}'
+        | '\u{23f3}'
+        | '\u{25fd}'..='\u{25fe}'
+        | '\u{2614}'..='\u{2615}'
+        | '\u{2648}'..='\u{2653}'
+        | '\u{267f}'
+        | '\u{2693}'
+        | '\u{26a1}'
+        | '\u{26aa}'..='\u{26ab}'
+        | '\u{26bd}'..='\u{26be}'
+        | '\u{26c4}'..='\u{26c5}'
+        | '\u{26ce}'
+        | '\u{26d4}'
+        | '\u{26ea}'
+        | '\u{26f2}'..='\u{26f3}'
+        | '\u{26f5}'
+        | '\u{26fa}'
+        | '\u{26fd}'
+        | '\u{2705}'
+        | '\u{270a}'..='\u{270b}'
+        | '\u{2728}'
+        | '\u{274c}'
+        | '\u{274e}'
+        | '\u{2753}'..='\u{2755}'
+        | '\u{2757}'
+        | '\u{2795}'..='\u{2797}'
+        | '\u{27b0}'
+        | '\u{27bf}'
+        | '\u{2b1b}'..='\u{2b1c}'
+        | '\u{2b50}'
+        | '\u{2b55}')
+}
 
 fn is_closer(c: char) -> bool {
     "、。？！」』）］｝〉》】".contains(c)
@@ -188,10 +254,22 @@ fn align(reading: &[char], surface: &[char], kinds: &[Kind]) -> Option<Vec<usize
                 }
                 continue;
             }
+            // 読みが決まっている記号は、読みの同じ並びに、cost なしで当てる。
+            if let Some(name) = mark_reading(surface[index]) {
+                let end = at + name.chars().count();
+                if end <= length && reads(&reading[at..end], name) {
+                    let cell = (index + 1) * width + end;
+                    if (cost, tie) < best[cell] {
+                        best[cell] = (cost, tie);
+                        from[cell] = at;
+                    }
+                }
+            }
             let table = match kinds[index] {
                 Kind::Kanji => &KANJI_COST,
                 Kind::Mark => &MARK_COST,
-                _ => &OTHER_COST,
+                Kind::Hiragana | Kind::Katakana => &KANA_COST,
+                Kind::Alnum => &OTHER_COST,
             };
             let mut extra = 0;
             for span in 0..=MAX_SPAN.min(length - at) {
@@ -317,6 +395,76 @@ pub fn drop_added_marks(reading: &str, surface: &str) -> String {
     } else {
         kept
     }
+}
+
+/// 表記の中の、model がかなから作った記号を調べた結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MadeMarks {
+    /// 記号を、記号に当たる読みに戻した表記。
+    pub restored: String,
+    /// 表記が、記号だけか。読みに打った記号は、記号に数える。
+    pub whole: bool,
+    /// かなから作った記号の中に、句読点があるか。
+    pub punctuation: bool,
+    /// かなから作った記号の中に、絵文字があるか。
+    pub emoji: bool,
+}
+
+/// 表記の中の、model がかなから作った記号を調べる。かなから作った記号が無いときは、`None` を返す。
+///
+/// model が出した記号が続く所は、まとめて見る。読みに打った記号、model が足した、読みのどの文字にも当たらない記号、
+/// 読みが決まっている記号（「ぱーせんと」に当たる「%」）は、かなから作った記号に数えない。
+pub(crate) fn made_marks(reading: &str, surface: &str) -> Option<MadeMarks> {
+    let reading_chars: Vec<char> = reading.chars().collect();
+    let surface_chars: Vec<char> = surface.chars().collect();
+    let kinds = kinds(&surface_chars);
+    if !kinds.contains(&Kind::Mark) {
+        return None;
+    }
+    let positions = align(&reading_chars, &surface_chars, &kinds)?;
+    // 読みに打った記号か。読みの中の同じ文字に当たっている。
+    let typed = |index: usize| {
+        positions[index + 1] == positions[index] + 1
+            && to_hiragana(reading_chars[positions[index]]) == to_hiragana(surface_chars[index])
+    };
+    // model が出した記号か。読みに打った記号ではない。
+    let made = |index: usize| kinds[index] == Kind::Mark && !typed(index);
+    let count = surface_chars.len();
+    let mut restored = String::with_capacity(reading.len().max(surface.len()));
+    let (mut found, mut punctuation, mut emoji) = (false, false, false);
+    let mut start = 0;
+    while start < count {
+        if !made(start) {
+            restored.push(surface_chars[start]);
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < count && made(end) {
+            end += 1;
+        }
+        let marks = &surface_chars[start..end];
+        let read = &reading_chars[positions[start]..positions[end]];
+        let own_reading = match marks {
+            [mark] => mark_reading(*mark).is_some_and(|name| reads(read, name)),
+            _ => false,
+        };
+        if read.is_empty() || own_reading {
+            restored.extend(marks);
+        } else {
+            found = true;
+            punctuation |= marks.iter().any(|&c| PUNCTUATION.contains(c));
+            emoji |= marks.iter().any(|&c| is_emoji(c));
+            restored.extend(read);
+        }
+        start = end;
+    }
+    found.then(|| MadeMarks {
+        restored,
+        whole: kinds.iter().all(|&kind| kind == Kind::Mark),
+        punctuation,
+        emoji,
+    })
 }
 
 /// 表記の中の、半角の数字の並びの種類。
@@ -754,6 +902,17 @@ mod tests {
     }
 
     #[test]
+    fn drop_added_marks_keeps_marks_made_from_kana_on_both_sides_of_a_kana() {
+        assert_eq!(drop_added_marks("まるとばつ", "○と×"), "○と×");
+        assert_eq!(drop_added_marks("かっことかっこ", "()と()"), "()と()");
+        assert_eq!(drop_added_marks("ねこのほし", "🐱の⭐"), "🐱の⭐");
+        assert_eq!(
+            drop_added_marks("まるとばつとさんかく", "○と×と△"),
+            "○と×と△"
+        );
+    }
+
+    #[test]
     fn drop_added_marks_keeps_typed_marks_and_marks_made_from_kana() {
         for (reading, surface) in [
             ("きょうは、さんにん。", "今日は、3人。"),
@@ -769,6 +928,14 @@ mod tests {
             ("えーびーしー", "ＡＢＣ"),
             ("ぱーせんと", "％"),
             ("100ぱーせんと", "100％"),
+            // model がかなから作った数字の隣の「%」。
+            ("ひゃくぱーせんと", "100%"),
+            ("ひゃくぱーせんと", "100％"),
+            ("ごぱーせんと", "5%"),
+            ("じゅっぱーせんと", "10%"),
+            ("なんぱーせんと", "何%"),
+            ("きゅうじゅうきゅうぱーせんとです", "99%です"),
+            ("ごぱーせんと", "五%"),
             ("、つぎの", "、次の"),
             ("きょうとではたらく", "京都で働く"),
             ("", ""),
@@ -777,10 +944,178 @@ mod tests {
         ] {
             assert_eq!(drop_added_marks(reading, surface), surface, "{reading}");
         }
+        // 読みに「ぱーせんと」が無いときの「%」は、model が足した記号である。
+        assert_eq!(drop_added_marks("ひゃく", "100%"), "100");
+        assert_eq!(drop_added_marks("ひゃくえん", "100%円"), "100円");
         // 打った記号の隣に model が足した記号は、消える。
         assert_eq!(drop_added_marks("げんき。", "元気。！"), "元気。");
         assert_eq!(drop_added_marks("「てすと」", "「テスト」。"), "「テスト」");
         assert_eq!(drop_added_marks("（かっこ）", "（()）。"), "（()）");
+    }
+
+    /// かなから作った記号を調べた結果を、かなに戻した表記、全体が記号か、句読点があるか、絵文字があるかの組で返す。
+    fn made(reading: &str, surface: &str) -> Option<(String, bool, bool, bool)> {
+        made_marks(reading, surface)
+            .map(|made| (made.restored, made.whole, made.punctuation, made.emoji))
+    }
+
+    /// `made` が返す組を作る。
+    fn restored(
+        surface: &str,
+        whole: bool,
+        punctuation: bool,
+        emoji: bool,
+    ) -> Option<(String, bool, bool, bool)> {
+        Some((surface.to_owned(), whole, punctuation, emoji))
+    }
+
+    #[test]
+    fn made_marks_surface_without_marks_made_from_kana_has_none() {
+        for (reading, surface) in [
+            ("かな", "仮名"),
+            ("きょうは、さんにん。", "今日は、3人。"),
+            ("げんきです。", "元気です。"),
+            ("「かっこ」", "「括弧」"),
+            ("やま／かわ", "山／川"),
+            ("100％たっせい", "100％達成"),
+            // 「%」は、読みが決まっている記号で、かなから作った記号に数えない。
+            ("ひゃくぱーせんと", "100%"),
+            ("ごぱーせんと", "5%"),
+            ("ぱーせんと", "%"),
+            ("なんぱーせんと", "何％"),
+            // model が足した、読みのどの文字にも当たらない記号は、かなから作った記号ではない。
+            ("げんきです", "元気です。"),
+            ("", "。"),
+            ("", ""),
+        ] {
+            assert_eq!(made(reading, surface), None, "{reading} {surface}");
+        }
+    }
+
+    #[test]
+    fn made_marks_whole_reading_made_into_marks_is_whole() {
+        assert_eq!(made("かける", "×"), restored("かける", true, false, false));
+        assert_eq!(made("まる", "○"), restored("まる", true, false, false));
+        assert_eq!(made("ひく", "−"), restored("ひく", true, false, false));
+        assert_eq!(made("かっこ", "()"), restored("かっこ", true, false, false));
+        assert_eq!(
+            made("まるまる", "○○"),
+            restored("まるまる", true, false, false)
+        );
+        // 読みに打った記号は、記号に数える。
+        assert_eq!(
+            made("かっこ。", "()。"),
+            restored("かっこ。", true, false, false)
+        );
+        assert_eq!(
+            made("「まる」", "「○」"),
+            restored("「まる」", true, false, false)
+        );
+    }
+
+    #[test]
+    fn made_marks_part_of_the_reading_made_into_marks_is_restored_to_kana() {
+        assert_eq!(
+            made("こまる", "コ○"),
+            restored("コまる", false, false, false)
+        );
+        assert_eq!(
+            made("こまる", "こ○"),
+            restored("こまる", false, false, false)
+        );
+        assert_eq!(
+            made("かけるが", "×が"),
+            restored("かけるが", false, false, false)
+        );
+        assert_eq!(
+            made("かけるなら", "×なら"),
+            restored("かけるなら", false, false, false)
+        );
+        assert_eq!(
+            made("かっこでかこむ", "()で囲む"),
+            restored("かっこで囲む", false, false, false)
+        );
+        assert_eq!(
+            made("やせいみにかけるが、", "野生ミニ×が、"),
+            restored("野生ミニかけるが、", false, false, false)
+        );
+        // 数字と英字の隣の記号も、表記の一部である。
+        assert_eq!(
+            made("5かける3", "5×3"),
+            restored("5かける3", false, false, false)
+        );
+        // 記号が 2 か所にあるときは、どちらもかなに戻す。
+        assert_eq!(
+            made("まるとばつ", "○と×"),
+            restored("まるとばつ", false, false, false)
+        );
+        assert_eq!(
+            made("かっことかっこ", "()と()"),
+            restored("かっことかっこ", false, false, false)
+        );
+    }
+
+    #[test]
+    fn made_marks_punctuation_made_from_kana_is_found() {
+        assert_eq!(
+            made("のぞましい", "、ぞましい"),
+            restored("のぞましい", false, true, false)
+        );
+        assert_eq!(
+            made("うんん", "う？？"),
+            restored("うんん", false, true, false)
+        );
+        assert_eq!(
+            made("だとおもいますけど", "だと思います。"),
+            restored("だと思いますけど", false, true, false)
+        );
+        assert_eq!(made("んー", "？"), restored("んー", true, true, false));
+        // かなから作った記号に、model が句読点を混ぜた表記。
+        assert_eq!(
+            made("かっこ", "()!)"),
+            restored("かっこ", true, true, false)
+        );
+        assert_eq!(made("かっこ", "()!"), restored("かっこ", true, true, false));
+        // 読みに打った句読点は、かなから作った記号ではない。
+        assert_eq!(
+            made("まる。", "○。"),
+            restored("まる。", true, false, false)
+        );
+    }
+
+    #[test]
+    fn made_marks_emoji_made_from_kana_is_found() {
+        assert_eq!(made("ほし", "⭐"), restored("ほし", true, false, true));
+        assert_eq!(made("ねこ", "🐱"), restored("ねこ", true, false, true));
+        assert_eq!(
+            made("ちゅうごく", "🇨🇳"),
+            restored("ちゅうごく", true, false, true)
+        );
+        assert_eq!(
+            made("けいかい", "⚠\u{fe0f}"),
+            restored("けいかい", true, false, true)
+        );
+        assert_eq!(
+            made("ねこの", "🐱の"),
+            restored("ねこの", false, false, true)
+        );
+        // 文字の記号は、絵文字ではない。
+        assert_eq!(made("ほし", "☆"), restored("ほし", true, false, false));
+        assert_eq!(
+            made("やじるし", "→"),
+            restored("やじるし", true, false, false)
+        );
+        assert_eq!(made("こめ", "※"), restored("こめ", true, false, false));
+    }
+
+    #[test]
+    fn is_emoji_pictographs_are_emoji_and_text_symbols_are_not() {
+        for c in "⭐⭕🐱🐈🌟🇯🇵🀄🫣✅❗☔⌚\u{fe0f}\u{20e3}".chars() {
+            assert!(is_emoji(c), "{c}");
+        }
+        for c in "×○☆★→※〒♪−%()・、。⚠♨☝©あ亜aA1\u{fe0e}".chars() {
+            assert!(!is_emoji(c), "{c}");
+        }
     }
 
     /// 読みに入る文字。ひらがな、数字、記号、英字を混ぜる。
@@ -852,6 +1187,36 @@ mod tests {
         #[test]
         fn drop_added_marks_keeps_a_surface_equal_to_the_reading(reading in any_reading()) {
             prop_assert_eq!(drop_added_marks(&reading, &reading), reading);
+        }
+
+        #[test]
+        fn made_marks_only_replaces_marks_with_kana_of_the_reading(
+            reading in any_reading(), surface in "[あ-おかきしのをんっゃーア-オ一-十0-9A-Za-z、。？！％「」（）・!×○%🐱⭐]{0,24}"
+        ) {
+            let Some(made) = made_marks(&reading, &surface) else {
+                return Ok(());
+            };
+            // 記号でない文字は、すべて、同じ順番で残る。
+            let others = |text: &str| -> String {
+                let chars: Vec<char> = text.chars().collect();
+                let kinds = kinds(&chars);
+                chars.iter().zip(&kinds).filter(|(_, kind)| **kind != Kind::Mark).map(|(c, _)| *c).collect()
+            };
+            let mut rest = made.restored.chars();
+            prop_assert!(others(&surface).chars().all(|c| rest.any(|d| d == c)), "{:?}", made);
+            prop_assert_ne!(&made.restored, &surface);
+            prop_assert_eq!(made.whole, others(&surface).is_empty());
+            prop_assert_eq!(made.emoji && !surface.chars().any(is_emoji), false);
+        }
+
+        #[test]
+        fn made_marks_surface_equal_to_the_reading_has_none(reading in any_reading()) {
+            prop_assert_eq!(made_marks(&reading, &reading), None);
+        }
+
+        #[test]
+        fn made_marks_any_text_does_not_panic(reading in "\\PC{0,20}", surface in "\\PC{0,20}") {
+            let _ = made_marks(&reading, &surface);
         }
     }
 }

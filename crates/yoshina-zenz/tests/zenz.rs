@@ -5,6 +5,7 @@
 use proptest::prelude::*;
 use yoshina_core::model::{Model, ModelError};
 use yoshina_zenz::gguf::Gguf;
+use yoshina_zenz::network::Network;
 use yoshina_zenz::tokenizer::Tokenizer;
 use yoshina_zenz::{Zenz, build_prompt, default_model_path};
 
@@ -138,6 +139,88 @@ fn convert_calls_do_not_affect_each_other() {
         first
     );
     assert_eq!(zenz.convert("", "こうえんでこうえんをきく").unwrap(), other);
+}
+
+#[test]
+fn model_calls_after_other_prompts_return_the_same_values_as_a_new_model() {
+    // 同じ prompt、先頭が同じ prompt、短くなった prompt、別の prompt を、続けて渡す。
+    let calls = [
+        ("", "きのう"),
+        ("", "きのう"),
+        ("", "きのうのよる"),
+        ("", "きの"),
+        ("新しい画面に追加する", "きのう"),
+        ("新しい画面に追加する", "きのうがたりない"),
+        ("新しい画面に追加する機能", "きのう"),
+        ("新しい画面に", "きのう"),
+        ("", "きょうとではたらく"),
+        ("新しい画面に追加する", "きのう"),
+        ("", ""),
+        ("新しい画面に追加する", "きのう"),
+    ];
+    let surfaces = ["昨日", "機能", "きのうの夜"];
+    let mut reused = load();
+    for (index, (context, reading)) in calls.into_iter().enumerate() {
+        let mut fresh = load();
+        // 呼ぶ順番を、回ごとに変える。
+        for call in 0..3 {
+            match (index + call) % 3 {
+                0 => assert_eq!(
+                    reused.convert(context, reading),
+                    fresh.convert(context, reading),
+                    "{index}: {context} + {reading}"
+                ),
+                1 => assert_eq!(
+                    reused.candidates(context, reading, 5),
+                    fresh.candidates(context, reading, 5),
+                    "{index}: {context} + {reading}"
+                ),
+                _ => assert_eq!(
+                    reused.log_probs(context, reading, &surfaces),
+                    fresh.log_probs(context, reading, &surfaces),
+                    "{index}: {context} + {reading}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn model_calls_after_a_too_long_prompt_return_the_same_values_as_a_new_model() {
+    let mut reused = load();
+    let long = "あ".repeat(250);
+    assert_eq!(reused.convert("", &long), Err(ModelError::TooLong));
+    assert_eq!(reused.candidates("", &long, 3), Err(ModelError::TooLong));
+    assert_eq!(reused.convert("", "あああ"), load().convert("", "あああ"));
+    assert_eq!(
+        reused.candidates("", &"あ".repeat(40), 3),
+        load().candidates("", &"あ".repeat(40), 3)
+    );
+}
+
+#[test]
+fn state_prefix_continues_like_a_state_that_stopped_there() {
+    let path = default_model_path();
+    let network = Network::load(&Gguf::open(&path).unwrap()).unwrap();
+    let step_all = |tokens: &[u32]| {
+        let mut state = network.new_state();
+        let mut logits = vec![0.0f32; network.vocab_size()];
+        for &token in tokens {
+            network.step(&mut state, token, Some(&mut logits));
+        }
+        (state, logits)
+    };
+    let (long, _) = step_all(&[300, 301, 302, 303, 304, 305]);
+    for keep in 0..=6 {
+        let mut state = long.prefix(keep);
+        assert_eq!(state.len(), keep);
+        let mut logits = vec![0.0f32; network.vocab_size()];
+        network.step(&mut state, 400, Some(&mut logits));
+        let tokens: Vec<u32> = (300..300 + keep as u32).chain([400]).collect();
+        assert_eq!(logits, step_all(&tokens).1, "{keep}");
+    }
+    // 持っている token より長い範囲を求めると、全体を返す。
+    assert_eq!(long.prefix(100).len(), 6);
 }
 
 #[test]
@@ -415,6 +498,21 @@ fn log_probs_calls_do_not_affect_each_other() {
     zenz.log_probs("追加する", "きかん", &["期間"]).unwrap();
     assert_eq!(zenz.convert("", "きのう"), Ok("昨日".to_owned()));
     assert_eq!(zenz.log_probs("", "きのう", &["昨日", "機能"]), Ok(first));
+}
+
+#[test]
+fn log_probs_prompt_over_the_limit_returns_too_long() {
+    let mut zenz = load();
+    // 直前の文と読みだけで、model が一度に扱える長さを超える。
+    for reading in ["あ".repeat(250), "あ".repeat(251), "あ".repeat(1000)] {
+        assert_eq!(
+            zenz.log_probs("", &reading, &["あ"]),
+            Err(ModelError::TooLong),
+            "{}",
+            reading.chars().count()
+        );
+    }
+    assert_eq!(zenz.log_probs("", &"あ".repeat(1000), &[]), Ok(Vec::new()));
 }
 
 #[test]

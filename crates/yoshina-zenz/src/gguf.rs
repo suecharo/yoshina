@@ -3,13 +3,19 @@
 //! GGUF は、model の設定（key と値の組）と、名前の付いた tensor を 1 つの file に入れる形式である。
 //! file の中身は信用しない。壊れた file を読んでも、panic せずに error を返す。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::linalg::Matrix;
+pub use crate::linalg::f16_to_f32;
+use crate::linalg::{Matrix, Table};
 
 const MAGIC: &[u8; 4] = b"GGUF";
+/// file の先頭から最初に読む byte の数。設定と tensor の一覧が入る大きさにしてある。
+const FIRST_READ: usize = 1 << 20;
 const DEFAULT_ALIGNMENT: usize = 32;
 /// Q8_0 は、32 個の値を 1 つの block にまとめる。block は、f16 の倍率と 32 個の i8 である。
 const Q8_0_BLOCK_VALUES: usize = 32;
@@ -79,9 +85,20 @@ pub struct TensorInfo {
     bytes: usize,
 }
 
-/// 読み込んだ GGUF の file。
+/// tensor の値を読む元。
+enum Source {
+    /// file の全体。
+    Memory(Vec<u8>),
+    /// 開いた file。tensor の値は、取り出すときに読む。
+    File(File),
+}
+
+/// 設定と tensor の一覧を読んだ GGUF の file。
+///
+/// file から開いたときは、tensor の値を memory に持たない。tensor を取り出すときに、その tensor の値だけを読む。
+/// file の全体を memory に持つと、読み込みの間の memory の使用量が、file の大きさだけ増える。
 pub struct Gguf {
-    data: Vec<u8>,
+    source: Source,
     metadata: HashMap<String, Value>,
     tensors: HashMap<String, TensorInfo>,
 }
@@ -173,18 +190,55 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// file の先頭にある、設定と tensor の一覧。
+type Header = (HashMap<String, Value>, HashMap<String, TensorInfo>);
+
 impl Gguf {
-    /// file を読み込む。
+    /// file を開いて、設定と tensor の一覧を読む。
     pub fn open(path: &Path) -> Result<Self, GgufError> {
-        Self::parse(std::fs::read(path)?)
+        Self::open_reading_first(path, FIRST_READ)
+    }
+
+    /// file を開いて、設定と tensor の一覧を読む。最初に、先頭の `first` byte を読む。
+    ///
+    /// 設定と tensor の一覧が、読んだ範囲に入りきらないときは、範囲を広げて読み直す。
+    fn open_reading_first(path: &Path, first: usize) -> Result<Self, GgufError> {
+        let mut file = File::open(path)?;
+        let Ok(len) = usize::try_from(file.metadata()?.len()) else {
+            return format_error("file が大きすぎる");
+        };
+        let mut size = first.max(1);
+        loop {
+            let mut head = vec![0u8; size.min(len)];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut head)?;
+            match Self::parse_header(&head, len) {
+                Ok((metadata, tensors)) => {
+                    return Ok(Gguf {
+                        source: Source::File(file),
+                        metadata,
+                        tensors,
+                    });
+                }
+                Err(GgufError::Format(_)) if head.len() < len => size = size.saturating_mul(4),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// file の中身を解釈する。
     pub fn parse(data: Vec<u8>) -> Result<Self, GgufError> {
-        let mut reader = Reader {
-            data: &data,
-            position: 0,
-        };
+        let (metadata, tensors) = Self::parse_header(&data, data.len())?;
+        Ok(Gguf {
+            source: Source::Memory(data),
+            metadata,
+            tensors,
+        })
+    }
+
+    /// file の先頭の `data` から、設定と tensor の一覧を読む。`file_len` は、file の全体の byte の数である。
+    fn parse_header(data: &[u8], file_len: usize) -> Result<Header, GgufError> {
+        let mut reader = Reader { data, position: 0 };
         if reader.take(4)? != MAGIC {
             return format_error("先頭が GGUF でない");
         }
@@ -285,7 +339,7 @@ impl Gguf {
             let start = data_start.checked_add(raw.offset);
             let end = start.and_then(|start| start.checked_add(raw.bytes));
             match (start, end) {
-                (Some(start), Some(end)) if end <= data.len() => {
+                (Some(start), Some(end)) if end <= file_len => {
                     let info = TensorInfo {
                         dims: raw.dims,
                         tensor_type: raw.tensor_type,
@@ -299,11 +353,22 @@ impl Gguf {
             }
         }
 
-        Ok(Gguf {
-            data,
-            metadata,
-            tensors,
-        })
+        Ok((metadata, tensors))
+    }
+
+    /// tensor の値の byte 列を返す。file から開いたときは、file から読む。
+    fn bytes(&self, info: &TensorInfo) -> Result<Cow<'_, [u8]>, GgufError> {
+        match &self.source {
+            Source::Memory(data) => Ok(Cow::Borrowed(&data[info.start..info.start + info.bytes])),
+            Source::File(file) => {
+                // `&File` は、`File` を借りたまま、読む位置を動かして読める。
+                let mut file = file;
+                let mut bytes = vec![0u8; info.bytes];
+                file.seek(SeekFrom::Start(info.start as u64))?;
+                file.read_exact(&mut bytes)?;
+                Ok(Cow::Owned(bytes))
+            }
+        }
     }
 
     /// 設定の値を返す。
@@ -366,7 +431,7 @@ impl Gguf {
                 info.dims
             ));
         }
-        let bytes = &self.data[info.start..info.start + info.bytes];
+        let bytes = self.bytes(info)?;
         let mut values = Vec::with_capacity(info.len);
         match info.tensor_type {
             TensorType::F32 => {
@@ -391,6 +456,23 @@ impl Gguf {
         }
         Ok(values)
     }
+
+    /// tensor を、一部の値だけを引いて使う表として返す。半精度の tensor は、16 bit のまま返す。
+    pub fn table(&self, name: &str, dims: &[usize]) -> Result<Table, GgufError> {
+        match self.tensors.get(name) {
+            Some(info) if info.dims == dims && info.tensor_type == TensorType::F16 => {
+                let bytes = self.bytes(info)?;
+                let (chunks, _) = bytes.as_chunks::<2>();
+                Ok(Table::F16(
+                    chunks
+                        .iter()
+                        .map(|chunk| u16::from_le_bytes(*chunk))
+                        .collect(),
+                ))
+            }
+            _ => Ok(Table::F32(self.tensor(name, dims)?)),
+        }
+    }
 }
 
 impl Gguf {
@@ -408,7 +490,7 @@ impl Gguf {
         if info.tensor_type != TensorType::Q8_0 {
             return Ok(Matrix::from_f32(dims[0], self.tensor(name, dims)?));
         }
-        let bytes = &self.data[info.start..info.start + info.bytes];
+        let bytes = self.bytes(info)?;
         let (blocks, _) = bytes.as_chunks::<Q8_0_BLOCK_BYTES>();
         let mut scales = Vec::with_capacity(blocks.len());
         let mut values = Vec::with_capacity(info.len);
@@ -418,21 +500,6 @@ impl Gguf {
         }
         Ok(Matrix::from_q8(dims[0], values, scales))
     }
-}
-
-/// IEEE 754 の半精度の値を f32 にする。
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let negative = bits & 0x8000 != 0;
-    let exponent = u32::from((bits >> 10) & 0x1f);
-    let fraction = u32::from(bits & 0x3ff);
-    let magnitude = match exponent {
-        // 0 と非正規化数。値は fraction × 2^-24 である。
-        0 => fraction as f32 * (1.0 / 16_777_216.0),
-        0x1f if fraction == 0 => f32::INFINITY,
-        0x1f => f32::NAN,
-        _ => f32::from_bits(((exponent + 112) << 23) | (fraction << 13)),
-    };
-    if negative { -magnitude } else { magnitude }
 }
 
 #[cfg(test)]
@@ -666,6 +733,117 @@ mod tests {
         assert_eq!(plain.row(2), [1e-3, -7.25]);
         assert!(gguf.matrix("plain", &[3, 2]).is_err());
         assert!(gguf.matrix("missing", &[2, 3]).is_err());
+    }
+
+    /// test の間だけ置く file。
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(data: &[u8]) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            let name = format!(
+                "yoshina-gguf-test-{}-{}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, data).unwrap();
+            TempFile(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// 設定と tensor を、比べられる形で取り出す。
+    fn contents(gguf: &Gguf) -> (String, Vec<Value>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        (
+            gguf.string("general.architecture").unwrap().to_owned(),
+            gguf.array("tokenizer.ggml.tokens").unwrap().to_vec(),
+            gguf.tensor("plain", &[2, 3]).unwrap(),
+            gguf.tensor("half", &[4]).unwrap(),
+            gguf.tensor("quantized", &[32, 2]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn open_reads_the_same_metadata_and_tensors_as_parse() {
+        let file = TempFile::new(&sample());
+        let opened = Gguf::open(&file.0).unwrap();
+        let parsed = Gguf::parse(sample()).unwrap();
+        assert_eq!(contents(&opened), contents(&parsed));
+        let matrix = opened.matrix("quantized", &[32, 2]).unwrap();
+        assert_eq!(matrix.row(1), [2.0; 32]);
+    }
+
+    #[test]
+    fn open_reads_more_when_the_first_read_does_not_hold_the_header() {
+        let file = TempFile::new(&sample());
+        let parsed = Gguf::parse(sample()).unwrap();
+        for first in [0, 1, 4, 24, 100, 1 << 20] {
+            let opened = Gguf::open_reading_first(&file.0, first).unwrap();
+            assert_eq!(contents(&opened), contents(&parsed), "{first}");
+        }
+    }
+
+    #[test]
+    fn open_truncated_file_returns_error_at_every_length() {
+        let data = sample();
+        for len in 0..data.len() {
+            let file = TempFile::new(&data[..len]);
+            assert!(
+                Gguf::open_reading_first(&file.0, 16).is_err(),
+                "長さ {len} で error にならない"
+            );
+        }
+    }
+
+    #[test]
+    fn open_missing_file_returns_an_io_error() {
+        let file = TempFile::new(&sample());
+        let path = file.0.clone();
+        drop(file);
+        assert!(matches!(Gguf::open(&path), Err(GgufError::Io(_))));
+    }
+
+    #[test]
+    fn open_file_shortened_after_opening_returns_an_io_error_for_its_tensors() {
+        let data = sample();
+        let file = TempFile::new(&data);
+        let opened = Gguf::open(&file.0).unwrap();
+        // 読み込んだ後に、file が短くなった。
+        std::fs::write(&file.0, &data[..data.len() - 40]).unwrap();
+        assert!(matches!(
+            opened.tensor("quantized", &[32, 2]),
+            Err(GgufError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn table_keeps_the_values_in_the_format_of_the_file() {
+        let gguf = Gguf::parse(sample()).unwrap();
+        // 16 bit の小数は、16 bit のまま持つ。
+        let half = gguf.table("half", &[4]).unwrap();
+        assert!(matches!(half, Table::F16(_)));
+        assert_eq!(half.len(), 4);
+        let mut values = Vec::new();
+        half.extend_f32(0..4, &mut values);
+        assert_eq!(values, gguf.tensor("half", &[4]).unwrap());
+        // ほかの形式は、f32 にして持つ。
+        for (name, dims) in [("plain", [2, 3].as_slice()), ("quantized", &[32, 2])] {
+            let table = gguf.table(name, dims).unwrap();
+            assert!(matches!(table, Table::F32(_)), "{name}");
+            let expected = gguf.tensor(name, dims).unwrap();
+            let mut values = Vec::new();
+            table.extend_f32(0..expected.len(), &mut values);
+            assert_eq!(values, expected, "{name}");
+        }
+        assert!(gguf.table("half", &[2, 2]).is_err());
+        assert!(gguf.table("missing", &[4]).is_err());
     }
 
     #[test]

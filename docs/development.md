@@ -36,7 +36,7 @@ model の file が無いと、`cargo test` は失敗する。Mac に入れた yo
 macos/install.sh
 ```
 
-`macos/install.sh` は、変換の本体と macOS の IME の app を build し、bundle を ad-hoc 署名して、`~/Library/Input Methods/yoshina.app` に置く。その後に、動いている yoshina を止める。macOS は、次に yoshina が使われたときに、置き換えた yoshina を起動する。最後に、置いた bundle を、入力ソースとして macOS に登録する。
+`macos/install.sh` は、変換の本体と macOS の IME の app を build し、bundle を ad-hoc 署名して、`~/Library/Input Methods/yoshina.app` に置く。その後に、動いている yoshina を止める。macOS は、次に yoshina が使われたときに、置き換えた yoshina を起動する。続けて、置いた bundle を、入力ソースとして macOS に登録する。最後に、yoshina が入っていない、app ごとの入力ソースの cache を消す。
 
 最初の 1 回だけ、入力ソースに yoshina を足す。
 
@@ -44,25 +44,32 @@ macos/install.sh
 2. 「+」を押し、「日本語」の中の yoshina を選んで、「追加」を押す
 3. menu bar の入力メニューから yoshina を選ぶ
 
-macOS は、入力ソースの一覧を、process ごとの cache に持つ。システム設定の cache が古いと、yoshina が「日本語」の一覧に出ない。出ないときは、システム設定を終了し、システム設定の cache を消してから、開き直す。
+macOS は、sandbox の中で動く app ごとに、入力ソースの一覧の cache を持つ。cache は `$(getconf DARWIN_USER_CACHE_DIR)<app の bundle ID>/` の `com.apple.IntlDataCache.le` と `com.apple.IntlDataCache.le.kbdx` である。macOS は、入力ソースを足しても、cache を作り直さない。
 
-```bash
-rm "$(getconf DARWIN_USER_CACHE_DIR)com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le"*
-```
+- cache に yoshina が無い app で、yoshina に切り替えると、app が落ちる。macOS の、入力ソースを切り替える表示が、cache に無い入力ソースを扱えないためである
+- システム設定の cache に yoshina が無いと、yoshina が「日本語」の一覧に出ない
+- `macos/install.sh` が cache を消すと、macOS は、app を次に起動したときに、cache を作り直す。yoshina を入れたときに動いていた app は、終了して開き直すまで、古い一覧を使う
 
 Mac から消すときは、入力ソースから yoshina を外してから、`~/Library/Input Methods/yoshina.app` を消す。
 
 bundle を作るだけのときは、`macos/build.sh` を実行する。bundle は `target/macos/yoshina.app` にできる。
 
-## macOS が入力先を扱う順番を記録する
+## 入力先の動きを記録する
 
-macOS が、入力先の object を作る時、消す時、有効にする時、無効にする時と、前面の app が変わった時を、file に記録できる。入力ソースを切り替えたときの動きを調べるときに使う。
+調査用の記録を書く yoshina を入れると、次の 2 つを file に記録できる。
+
+- macOS が、入力先の object を作る時、消す時、有効にする時、無効にする時と、前面の app が変わった時。入力ソースを切り替えたときの動きを調べるときに使う
+- 入力先の app が、cursor の左の文字を返すか。入力を始める key で、yoshina が、入力先に cursor の位置と左の 40 文字を聞いて、返った値を記録する。記録するのは、app の bundle ID、返った位置と文字の数、yoshina が直前に確定した文字と末尾が一致した文字の数、呼び出しの時間である。1 つの app に聞くのは、yoshina を起動してから 30 回までである
 
 ```bash
 YOSHINA_TRACE=1 macos/install.sh
 ```
 
 `YOSHINA_TRACE=1` を付けて入れた yoshina は、`~/Library/Logs/yoshina-trace.log` に記録を書く。調べ終わったら、`macos/install.sh` で入れ直して、記録の file を消す。
+
+- 記録に、打った key、読み、表記、入力先が返した文字は書かない
+- Word、Excel、PowerPoint には、cursor の位置を聞かない。聞くと app が止まる恐れがある
+- 入力先への呼び出しは、返事が来るまで yoshina を止める。1 回の呼び出しが 0.5 秒を超えた app には、yoshina を起動し直すまで聞かない
 
 ## ローマ字の表を確かめる
 
@@ -117,6 +124,14 @@ cargo run --release -p yoshina-zenz --example learning 100000
 
 ```bash
 cargo run --release -p yoshina-core --example prediction 50000
+```
+
+## memory を測る
+
+変換の本体が確保する memory（heap）を、model の読み込み、カタカナの語と英語のつづりの表、変換、候補の一覧の段階ごとに表示する。段階が終わった後も持ち続ける大きさと、段階の途中の最大の大きさが出る。macOS の IME の app が使う memory は入らない。
+
+```bash
+cargo run --release -p yoshina-zenz --example memory
 ```
 
 ## 変換を試す

@@ -74,6 +74,55 @@ fn same_number(digits: &str, kanji: &str) -> bool {
     }
 }
 
+/// 半角の数字の並び `digits` を、位取りの書き方の漢数字にする（「120」が「百二十」）。
+///
+/// 0、先頭が 0 の数字、1 京以上の数、数字でない文字があるときは、`None` を返す。
+pub(crate) fn kanji_numeral(digits: &str) -> Option<String> {
+    const DIGITS: [&str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    const LIMIT: u128 = 10_000_000_000_000_000;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits
+        .parse::<u128>()
+        .ok()
+        .filter(|&number| number < LIMIT)?;
+    // 「万」「億」「兆」で区切った、4 桁の値を書く。「十」「百」「千」の左の「一」は書かない。
+    let section = |value: u128| {
+        let mut text = String::new();
+        for (unit, name) in [(1000, "千"), (100, "百"), (10, "十")] {
+            let digit = (value / unit % 10) as usize;
+            if digit > 1 {
+                text.push_str(DIGITS[digit]);
+            }
+            if digit > 0 {
+                text.push_str(name);
+            }
+        }
+        text.push_str(DIGITS[(value % 10) as usize]);
+        text
+    };
+    let mut text = String::new();
+    for (unit, name) in [
+        (1_000_000_000_000, "兆"),
+        (100_000_000, "億"),
+        (10_000, "万"),
+    ] {
+        let value = number / unit % 10_000;
+        if value > 0 {
+            // 「万」「億」「兆」の左の「一」は書く。
+            text.push_str(&if value == 1 {
+                "一".to_owned()
+            } else {
+                section(value)
+            });
+            text.push_str(name);
+        }
+    }
+    text.push_str(&section(number % 10_000));
+    Some(text)
+}
+
 /// 0 から 9 の漢数字の値。
 fn digit_value(c: char) -> Option<u32> {
     "〇一二三四五六七八九"
@@ -211,6 +260,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kanji_numeral_writes_the_value_with_positional_numerals() {
+        for (digits, kanji) in [
+            ("1", "一"),
+            ("9", "九"),
+            ("10", "十"),
+            ("11", "十一"),
+            ("15", "十五"),
+            ("20", "二十"),
+            ("99", "九十九"),
+            ("100", "百"),
+            ("101", "百一"),
+            ("110", "百十"),
+            ("120", "百二十"),
+            ("305", "三百五"),
+            ("999", "九百九十九"),
+            ("1000", "千"),
+            ("2026", "二千二十六"),
+            ("10000", "一万"),
+            ("15000", "一万五千"),
+            ("10000000", "千万"),
+            ("100000000", "一億"),
+            ("12345678", "千二百三十四万五千六百七十八"),
+            (
+                "9999999999999999",
+                "九千九百九十九兆九千九百九十九億九千九百九十九万九千九百九十九",
+            ),
+        ] {
+            assert_eq!(kanji_numeral(digits).as_deref(), Some(kanji), "{digits}");
+        }
+    }
+
+    #[test]
+    fn kanji_numeral_zero_leading_zeros_and_other_text_have_no_numeral() {
+        for digits in [
+            "0",
+            "00",
+            "01",
+            "030",
+            "",
+            "一",
+            "1a",
+            "１",
+            "-1",
+            "1.5",
+            "10000000000000000",
+            "99999999999999999999999999999999999999999999",
+        ] {
+            assert_eq!(kanji_numeral(digits), None, "{digits}");
+        }
+    }
+
     /// `surface` の中の、半角の数字の並びの範囲。
     fn digit_runs(surface: &str) -> Vec<Range<usize>> {
         let mut runs: Vec<Range<usize>> = Vec::new();
@@ -274,44 +375,6 @@ mod tests {
         assert!(!is_kanji_form("3月", &[], "三月"));
     }
 
-    /// 位取りの書き方の漢数字。
-    fn positional(number: u128) -> String {
-        const DIGITS: [&str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
-        let section = |value: u128| {
-            let mut text = String::new();
-            for (unit, name) in [(1000, "千"), (100, "百"), (10, "十")] {
-                let digit = (value / unit % 10) as usize;
-                if digit > 1 {
-                    text.push_str(DIGITS[digit]);
-                }
-                if digit > 0 {
-                    text.push_str(name);
-                }
-            }
-            text.push_str(DIGITS[(value % 10) as usize]);
-            text
-        };
-        let mut text = String::new();
-        for (unit, name) in [
-            (1_000_000_000_000, "兆"),
-            (100_000_000, "億"),
-            (10_000, "万"),
-        ] {
-            let value = number / unit % 10_000;
-            if value > 0 {
-                // 「万」「億」「兆」の左の「一」は省かない。
-                text.push_str(&if value == 1 {
-                    "一".to_owned()
-                } else {
-                    section(value)
-                });
-                text.push_str(name);
-            }
-        }
-        text.push_str(&section(number % 10_000));
-        text
-    }
-
     /// 数字を 1 文字ずつ書いた漢数字。
     fn digit_by_digit(digits: &str) -> String {
         digits
@@ -329,7 +392,7 @@ mod tests {
         #[test]
         fn same_number_accepts_both_writings_of_the_same_value(number in 1u128..10_000_000_000_000_000) {
             let digits = number.to_string();
-            prop_assert!(same_number(&digits, &positional(number)), "{}", positional(number));
+            prop_assert!(same_number(&digits, &kanji_numeral(&number.to_string()).unwrap()), "{}", kanji_numeral(&number.to_string()).unwrap());
             prop_assert!(same_number(&digits, &digit_by_digit(&digits)));
         }
 
@@ -340,8 +403,15 @@ mod tests {
         ) {
             prop_assume!(number != other);
             let digits = number.to_string();
-            prop_assert!(!same_number(&digits, &positional(other)));
+            prop_assert!(!same_number(&digits, &kanji_numeral(&other.to_string()).unwrap()));
             prop_assert!(!same_number(&digits, &digit_by_digit(&other.to_string())));
+        }
+
+        #[test]
+        fn kanji_numeral_any_text_does_not_panic(digits in "\\PC{0,24}") {
+            if let Some(kanji) = kanji_numeral(&digits) {
+                prop_assert!(same_number(&digits, &kanji));
+            }
         }
 
         #[test]
@@ -363,7 +433,7 @@ mod tests {
                 start: left.len(),
                 end: left.len() + number.to_string().len(),
             }];
-            let kanji = format!("{left}{}{middle}{typed}", positional(number));
+            let kanji = format!("{left}{}{middle}{typed}", kanji_numeral(&number.to_string()).unwrap());
             prop_assert!(is_kanji_form(&surface, &made, &kanji));
             prop_assert!(!is_kanji_form(&surface, &made, &surface));
         }

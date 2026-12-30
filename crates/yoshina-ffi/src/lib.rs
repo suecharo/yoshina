@@ -1263,6 +1263,71 @@ mod tests {
     }
 
     #[test]
+    fn model_writes_numbers_without_a_kanji_candidate_with_kanji_numerals() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        // model の候補に、「ついたち」の「一日」は無い。変換の本体が、数字を漢数字に書き換える。
+        assert_eq!(handle.convert(&model, "tuitati").preedit, "一日");
+        assert_eq!(handle.key_with(model.0, KEY_SPACE, " ", 0).preedit, "1日");
+        let shown = Handle::new().convert(&model, "tuitatikara").preedit;
+        assert_eq!(shown, "一日から");
+    }
+
+    #[test]
+    fn model_keeps_the_percent_made_from_kana() {
+        let model = LoadedModel::new();
+        let shown = |keys: &str| Handle::new().convert(&model, keys).preedit;
+        assert_eq!(shown("hyakupa-sento"), "100%");
+        // 「%」の左の数は、かなで打っても、半角の数字のままである。
+        assert_eq!(shown("gopa-sento"), "5%");
+        assert_eq!(shown("jyuppa-sento"), "10%");
+        // 数字の key で打った数の隣の「%」も残る。
+        assert_eq!(shown("100pa-sento"), "100%");
+    }
+
+    #[test]
+    fn model_marks_made_from_part_of_the_reading_return_to_kana() {
+        let model = LoadedModel::new();
+        let shown = |keys: &str| Handle::new().convert(&model, keys).preedit;
+        // model は「×が」「()と()」を返す。
+        assert_eq!(shown("kakeruga"), "かけるが");
+        assert_eq!(shown("kakkotokakko"), "かっことかっこ");
+        // 読みの全体が記号になった表記は、そのまま使う。
+        assert_eq!(shown("kakeru"), "×");
+        assert_eq!(shown("kakko"), "()");
+    }
+
+    #[test]
+    fn model_candidates_have_no_marks_made_from_part_of_the_reading() {
+        let model = LoadedModel::new();
+        let list = |keys: &str| {
+            let handle = Handle::new();
+            handle.convert(&model, keys);
+            handle.key_with(model.0, KEY_SPACE, " ", 0).candidates
+        };
+        // model は、「こまる」の候補に「コ○」「こ○」を、「のぞましい」の候補に「、ぞましい」を返す。
+        let candidates = list("komaru");
+        assert!(candidates.contains(&"困る".to_owned()), "{candidates:?}");
+        assert!(
+            candidates.iter().all(|c| !c.contains('○')),
+            "{candidates:?}"
+        );
+        let candidates = list("nozomasii");
+        assert!(
+            candidates.contains(&"望ましい".to_owned()),
+            "{candidates:?}"
+        );
+        assert!(
+            candidates.iter().all(|c| !c.contains('、')),
+            "{candidates:?}"
+        );
+        // 読みの全体が記号になった候補は、一覧に並ぶ。
+        let candidates = list("maru");
+        assert!(candidates.contains(&"○".to_owned()), "{candidates:?}");
+        assert!(candidates.contains(&"丸".to_owned()), "{candidates:?}");
+    }
+
+    #[test]
     fn model_surface_with_digits_that_are_not_in_the_reading_is_not_used() {
         let model = LoadedModel::new();
         let handle = Handle::new();

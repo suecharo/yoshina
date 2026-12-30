@@ -190,6 +190,20 @@ mod tests {
     }
 
     #[test]
+    fn candidate_list_has_no_surface_with_part_of_the_reading_made_into_marks() {
+        // model が「まる」を「○」に、「の」を「、」にした候補は、かなだけの表記ではない。
+        let mut model = listing(&["困る", "こまる", "コ○", "こ○"]);
+        let list = candidate_list(&mut model, "", "こまる", "困る", 8, None);
+        assert_eq!(surfaces(&list), ["困る", "こまる", "コマル"]);
+        assert_eq!(descriptions(&list), ["", "ひらがな", "カタカナ"]);
+
+        let mut model = listing(&["望ましい", "、ぞましい"]);
+        let list = candidate_list(&mut model, "", "のぞましい", "望ましい", 8, None);
+        assert_eq!(surfaces(&list), ["望ましい", "のぞましい", "ノゾマシイ"]);
+        assert_eq!(descriptions(&list), ["", "ひらがな", "カタカナ"]);
+    }
+
+    #[test]
     fn candidate_list_with_a_context_has_the_surface_converted_without_the_context() {
         // 直前の文があると「機能」を作り、候補にも「機能」だけを返す model。
         let model = || {
