@@ -1189,6 +1189,45 @@ mod tests {
     }
 
     #[test]
+    fn model_writes_numbers_typed_in_kana_with_kanji_numerals() {
+        let model = LoadedModel::new();
+        let convert = |keys: &str| {
+            let handle = Handle::new();
+            let shown = handle.convert(&model, keys).preedit;
+            // 2 番目の候補。
+            let second = handle.key_with(model.0, KEY_SPACE, " ", 0).preedit;
+            (shown, second)
+        };
+        let pair = |shown: &str, second: &str| (shown.to_owned(), second.to_owned());
+        // かなで打った数は漢数字になり、半角の数字の表記は 2 番目の候補になる。
+        assert_eq!(convert("ikkai"), pair("一回", "1回"));
+        assert_eq!(convert("hyakuenn"), pair("百円", "100円"));
+        assert_eq!(convert("sannnin"), pair("三人", "3人"));
+        assert_eq!(convert("nijuuniti"), pair("二十日", "20日"));
+        // 数字の key で打った数は、半角の数字のままである。
+        assert_eq!(convert("1kai").0, "1回");
+        assert_eq!(convert("100enn").0, "100円");
+        assert_eq!(convert("3nin").0, "3人");
+        // 英字の隣の数字と、漢数字の候補が無い数は、半角の数字のままである。
+        assert_eq!(convert("yonke-").0, "4K");
+        assert_eq!(convert("nisennnijuurokunenn").0, "2026年");
+    }
+
+    #[test]
+    fn model_surface_with_digits_that_are_not_in_the_reading_is_not_used() {
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        // 直前の文を「一回1回」にする。
+        assert_eq!(handle.convert(&model, "ikkai"), converted("一回"));
+        handle.key(KEY_RETURN, "\r", 0);
+        handle.convert(&model, "ikkai");
+        assert_eq!(handle.key_with(model.0, KEY_SPACE, " ", 0).preedit, "1回");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("1回"));
+        // model は「1回1回」を返す。読みに無い数字を足した表記は、使わない。
+        assert_eq!(handle.convert(&model, "1kai"), converted("1回"));
+    }
+
+    #[test]
     fn model_lists_the_candidates_of_the_selected_segment() {
         let model = LoadedModel::new();
         let handle = Handle::new();

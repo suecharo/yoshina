@@ -2,7 +2,8 @@
 
 use crate::kana::to_katakana;
 use crate::model::{Model, ModelError};
-use crate::segment::drop_added_marks;
+use crate::number::is_kanji_form;
+use crate::segment::{adds_digits, drop_added_marks, made_digits};
 
 /// 候補の一覧に並べる、変換で表示した表記と model が作った候補の数の上限。
 pub const CANDIDATE_COUNT: usize = 8;
@@ -13,15 +14,16 @@ const BREAKS: [char; 4] = ['、', '。', '？', '！'];
 /// 読みを表記に変換する。
 ///
 /// 読みの中の数字、記号、英字は、表記の中でも同じ文字で、同じ順番に並ぶ。
+/// かなで打った数は、model の候補に漢数字の表記があるときに、漢数字になる。
 /// model が足した、読みに無い記号は、表記に入らない。
 /// model が error か空の表記を返した所は、読みをそのまま表記にする。
 pub fn convert(model: &mut dyn Model, context: &str, reading: &str) -> String {
     // 最初に、読みの全体を渡す。model が、数字、記号、英字の隣の語を、隣の文字と一緒に見て選べる。
-    let whole = clean(reading, convert_long(model, context, reading));
-    if keeps_typed(reading, &whole) {
+    let whole = convert_part(model, context, reading);
+    if accepted(reading, &whole) {
         return whole;
     }
-    // model が数字、記号、英字を変えたときは、かなの並びだけを渡す。
+    // model が数字、記号、英字を変えたときと、読みに無い数字を足したときは、かなの並びだけを渡す。
     let parts = runs(reading);
     let mut surface = String::new();
     for (index, &(japanese, part)) in parts.iter().enumerate() {
@@ -30,27 +32,85 @@ pub fn convert(model: &mut dyn Model, context: &str, reading: &str) -> String {
             continue;
         }
         let left = format!("{context}{surface}");
-        let converted = clean(part, convert_long(model, &left, part));
+        let converted = convert_part(model, &left, part);
         // model が作った数字が、読みの中の数字とつながると、別の数になる。
         let joins_left = ends_with_digit(&surface) && starts_with_digit(&converted);
         let joins_right = ends_with_digit(&converted)
             && parts
                 .get(index + 1)
                 .is_some_and(|&(_, next)| starts_with_digit(next));
-        surface.push_str(if joins_left || joins_right {
-            part
-        } else {
-            &converted
-        });
+        surface.push_str(
+            if joins_left || joins_right || adds_digits(part, &converted) {
+                part
+            } else {
+                &converted
+            },
+        );
     }
     surface
+}
+
+/// 読みを model に渡して、表記を作る。
+///
+/// model が足した記号を消す。model が読みに無い数字を足したときは、model の候補の中から、足していない表記を選ぶ。
+/// かなで打った数を、漢数字にする。
+/// 数字を足していない候補が無いときは、数字を足した表記を返す。呼ぶ側が `accepted` で確かめる。
+fn convert_part(model: &mut dyn Model, context: &str, reading: &str) -> String {
+    let surface = clean(reading, convert_long(model, context, reading));
+    let added = adds_digits(reading, &surface);
+    if !added && kana_numbers(reading, &surface).is_empty() {
+        return surface;
+    }
+    let listed: Vec<String> = model
+        .candidates(context, reading, CANDIDATE_COUNT)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|candidate| clean(reading, candidate))
+        .collect();
+    let surface = if added {
+        match listed.iter().find(|candidate| accepted(reading, candidate)) {
+            Some(candidate) => candidate.clone(),
+            None => return surface,
+        }
+    } else {
+        surface
+    };
+    // かなで打った数を、漢数字にした表記を選ぶ。数の表記を、打つ key で選べるようにするためである。
+    let made = kana_numbers(reading, &surface);
+    listed
+        .into_iter()
+        .find(|candidate| is_kanji_form(&surface, &made, candidate))
+        .unwrap_or(surface)
+}
+
+/// 表記の中の、漢数字にする数字の並びを、範囲（byte）で返す。
+///
+/// model がかなから作った半角の数字である。数字の key で打った数字は入らない。
+/// 英字の隣の数字も入らない。名前の一部だからである（「4K」「Windows11」）。
+fn kana_numbers(reading: &str, surface: &str) -> Vec<std::ops::Range<usize>> {
+    let is_letter = |c: char| c.is_alphabetic() && !is_japanese(c);
+    let mut made = made_digits(reading, surface);
+    made.retain(|range| {
+        let left = surface[..range.start].chars().next_back();
+        let right = surface[range.end..].chars().next();
+        !left.is_some_and(is_letter) && !right.is_some_and(is_letter)
+    });
+    made
+}
+
+/// `surface` を、`reading` の表記として使えるか。
+///
+/// 読みの中の数字、記号、英字が同じ順番で並んでいて、model が足した、読みに無い数字が無い表記である。
+fn accepted(reading: &str, surface: &str) -> bool {
+    keeps_typed(reading, surface) && !adds_digits(reading, surface)
 }
 
 /// 候補の一覧に並べる表記を作る。
 ///
 /// 先頭は `first` である。変換で最初に表示した表記を渡す。続けて、model の候補を、確率の高い順に並べる。
 /// `first` と model の候補は、合わせて `count` 個までである。最後に、ひらがなの表記とカタカナの表記を並べる。
-/// 同じ表記は、先に出たほうだけを並べる。読みの中の数字、記号、英字が同じ順番で並んでいない候補は、並べない。
+/// 同じ表記は、先に出たほうだけを並べる。読みの中の数字、記号、英字が同じ順番で並んでいない候補と、
+/// model が読みに無い数字を足した候補は、並べない。
 /// model が足した、読みに無い記号は、候補から消してから並べる。
 pub fn candidates(
     model: &mut dyn Model,
@@ -74,7 +134,7 @@ pub fn candidates(
                 break;
             }
             let candidate = clean(reading, candidate);
-            if keeps_typed(reading, &candidate) {
+            if accepted(reading, &candidate) {
                 push_new(&mut list, &candidate);
             }
         }
@@ -432,11 +492,161 @@ mod tests {
                 Ok("0円0".to_owned())
             }
         });
-        assert_eq!(convert(&mut model, "", "10えん5"), "10えん5");
-        assert_eq!(convert(&mut model, "", "10えん"), "10えん");
-        assert_eq!(convert(&mut model, "", "えん5"), "えん5");
+        assert_eq!(
+            convert(&mut model, "", "10ぜろえんぜろ5"),
+            "10ぜろえんぜろ5"
+        );
+        assert_eq!(convert(&mut model, "", "10ぜろえんぜろ"), "10ぜろえんぜろ");
+        assert_eq!(convert(&mut model, "", "ぜろえんぜろ5"), "ぜろえんぜろ5");
         // 隣が数字でないときは、model が作った数字を使う。
-        assert_eq!(convert(&mut model, "", "1Aえん"), "1A0円0");
+        assert_eq!(convert(&mut model, "", "1Aぜろえんぜろ"), "1A0円0");
+    }
+
+    /// 「いっかい」を「1回」にして、`listed` を候補として返す model。
+    fn counter(listed: &[&str]) -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        Fake::new(|_, reading| {
+            Ok(replace_words(
+                reading,
+                &[("いっかい", "1回"), ("かい", "回")],
+            ))
+        })
+        .listing(listed)
+    }
+
+    #[test]
+    fn convert_number_typed_in_kana_becomes_kanji_numerals() {
+        let mut model = counter(&["1回", "一回", "1階", "一階"]);
+        assert_eq!(convert(&mut model, "前", "いっかい"), "一回");
+        // 候補は、同じ直前の文と読みで作る。
+        assert_eq!(
+            model.list_calls,
+            [("前".to_owned(), "いっかい".to_owned(), CANDIDATE_COUNT)]
+        );
+        // 数字のほかの文字が同じ候補だけを選ぶ。
+        let mut model = counter(&["1回", "1階", "いっかい", "一階", "一回"]);
+        assert_eq!(convert(&mut model, "", "もういっかい"), "もう1回");
+        // 漢数字の表記は、確率が低い候補からも選ぶ。
+        let mut model = counter(&["もう1回", "もう1階", "もう一階", "もう一回"]);
+        assert_eq!(convert(&mut model, "", "もういっかい"), "もう一回");
+    }
+
+    #[test]
+    fn convert_number_typed_with_digit_keys_stays_in_digits() {
+        let mut model = counter(&["一回"]);
+        assert_eq!(convert(&mut model, "", "1かい"), "1回");
+        // model が数字を作っていないときは、候補を作らない。
+        assert_eq!(model.list_calls, []);
+    }
+
+    #[test]
+    fn convert_number_without_a_kanji_candidate_stays_in_digits() {
+        let year = |_: &str, reading: &str| Ok(reading.replace("にせんにじゅうろくねん", "2026年"));
+        let mut model = Fake::new(year).listing(&["2026年", "2023年", "にせんにじゅうろくねん"]);
+        assert_eq!(convert(&mut model, "", "にせんにじゅうろくねん"), "2026年");
+        let mut model = Fake::new(year).failing_to_list();
+        assert_eq!(convert(&mut model, "", "にせんにじゅうろくねん"), "2026年");
+    }
+
+    #[test]
+    fn convert_kanji_candidate_with_another_value_or_other_text_is_not_chosen() {
+        let mut model = Fake::new(|_, reading| Ok(reading.replace("にじゅうにち", "20日")))
+            .listing(&[
+                "20日",
+                "に10日",
+                "二十二日",
+                "二重にち",
+                "二十日目",
+                "二十日",
+            ]);
+        assert_eq!(convert(&mut model, "", "にじゅうにち"), "二十日");
+    }
+
+    #[test]
+    fn convert_typed_digits_stay_when_a_made_digit_becomes_kanji() {
+        let mut model = Fake::new(|_, reading| Ok(reading.replace("がつみっか", "月3日")))
+            .listing(&["3月3日", "三月三日", "三月3日", "3月三日"]);
+        assert_eq!(convert(&mut model, "", "3がつみっか"), "3月三日");
+    }
+
+    #[test]
+    fn convert_digits_next_to_letters_stay_in_digits() {
+        let reply = |_: &str, reading: &str| {
+            Ok(replace_words(
+                reading,
+                &[("よんけー", "4K"), ("えーよん", "A4"), ("さんにん", "3人")],
+            ))
+        };
+        // 英字の隣の数字は、名前の一部である。漢数字の候補があっても、選ばない。
+        let mut model = Fake::new(reply).listing(&["4K", "四K"]);
+        assert_eq!(convert(&mut model, "", "よんけー"), "4K");
+        assert_eq!(model.list_calls, []);
+        let mut model = Fake::new(reply).listing(&["A4", "A四"]);
+        assert_eq!(convert(&mut model, "", "えーよん"), "A4");
+        // 同じ表記の中の、英字の隣でない数字は、漢数字にする。
+        let mut model = Fake::new(reply).listing(&["4Kで3人", "四Kで三人", "4Kで三人"]);
+        assert_eq!(convert(&mut model, "", "よんけーでさんにん"), "4Kで三人");
+    }
+
+    /// 「1かい」を「1回1回」にする model。直前の文の語をくり返して、読みに無い数字を足す。
+    fn repeater(listed: &[&str]) -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        Fake::new(|_, reading| {
+            Ok(replace_words(
+                reading,
+                &[("1かい", "1回1回"), ("ごにん", "5人3人"), ("かい", "回")],
+            ))
+        })
+        .listing(listed)
+    }
+
+    #[test]
+    fn convert_surface_with_added_digits_is_replaced_by_a_candidate_without_them() {
+        let mut model = repeater(&["1回1回", "1回2回", "1回", "1階"]);
+        assert_eq!(convert(&mut model, "一回1回", "1かい"), "1回");
+        // 選んだ候補の中の、かなで打った数は、漢数字にする。
+        let mut model = repeater(&["5人3人", "5人", "五人"]);
+        assert_eq!(convert(&mut model, "", "ごにん"), "五人");
+    }
+
+    #[test]
+    fn convert_surface_with_added_digits_and_no_good_candidate_is_converted_part_by_part() {
+        // 候補が無いときは、かなの並びだけを渡し直す。
+        let mut model = repeater(&["1回1回", "1回2回"]);
+        assert_eq!(convert(&mut model, "前", "1かい"), "1回");
+        assert_eq!(model.calls, [call("前", "1かい"), call("前1", "かい")]);
+        // かなの並びの表記にも数字を足す model のときは、読みのままにする。
+        let mut model = Fake::new(|_, reading| Ok(reading.replace("かい", "回1回")));
+        assert_eq!(convert(&mut model, "", "1かい"), "1かい");
+        let mut model = Fake::new(|_, _| Ok("5人3人".to_owned()));
+        assert_eq!(convert(&mut model, "", "ごにん"), "ごにん");
+    }
+
+    #[test]
+    fn candidates_with_added_digits_are_not_listed() {
+        let mut model = repeater(&["1回1回", "1回", "1回2回", "1階"]);
+        assert_eq!(
+            candidates(&mut model, "", "1かい", "1回", CANDIDATE_COUNT),
+            ["1回", "1階", "1かい", "1カイ"]
+        );
+    }
+
+    #[test]
+    fn convert_number_in_a_separately_converted_part_becomes_kanji_numerals() {
+        // 記号を別の文字にする model。記号の所で分けて、かなの並びごとに、漢数字の表記を選ぶ。
+        let mut model = Fake::new(|_, reading| {
+            Ok(replace_words(reading, &[("＠", "："), ("いっかい", "1回")]))
+        })
+        .listing_for("いっかい", &["1回", "一回"]);
+        assert_eq!(convert(&mut model, "", "＠いっかい"), "＠一回");
+    }
+
+    #[test]
+    fn candidates_after_kanji_numerals_list_the_digits() {
+        let mut model = counter(&["1回", "一回", "1階"]);
+        let first = convert(&mut model, "", "いっかい");
+        assert_eq!(
+            candidates(&mut model, "", "いっかい", &first, CANDIDATE_COUNT),
+            ["一回", "1回", "1階", "いっかい", "イッカイ"]
+        );
     }
 
     /// 何も変換しない model に、候補を持たせる。

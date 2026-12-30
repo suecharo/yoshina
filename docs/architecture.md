@@ -21,7 +21,7 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 
 | crate | 役割 |
 |---|---|
-| `yoshina-core` | key の動き、ローマ字の表、数字の隣の記号、入力中と変換中の状態、直前の文、かなの変換、読みを model に渡す方法、表記を文節に分ける方法、候補の一覧と日付の候補、model を動かす部分が満たす形（`Model`） |
+| `yoshina-core` | key の動き、ローマ字の表、数字の隣の記号、かなで打った数の表記、入力中と変換中の状態、直前の文、かなの変換、読みを model に渡す方法、表記を文節に分ける方法、候補の一覧と日付の候補、model を動かす部分が満たす形（`Model`） |
 | `yoshina-zenz` | zenz-v3.5-xsmall を動かす部分。GGUF の読み込み、tokenizer、model の計算、prompt |
 | `yoshina-cli` | terminal から変換を試す道具と、変換の精度を測る道具 |
 | `yoshina-ffi` | macOS の IME の app が呼ぶ C の関数と、関数の宣言（`include/yoshina.h`）。macOS の key の値を、`yoshina-core` の key に直す。model を読み込んで、`yoshina-core` に渡す |

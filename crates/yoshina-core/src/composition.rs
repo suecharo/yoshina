@@ -84,7 +84,16 @@ impl Composition {
         let mut typed = Vec::with_capacity(self.cells.len());
         let mut pending = String::new();
         let flush = |pending: &mut String, typed: &mut Vec<(char, bool)>| {
-            typed.extend(romaji::finish(pending).chars().map(|c| (c, false)));
+            let mut fixed = romaji::finish(pending);
+            if fixed.chars().count() != pending.chars().count() {
+                // cursor を動かして入れた英字が、続けて打つと 1 文字になる並び（「xn」）を作ることがある。
+                // 表示している文字と数が変わらないように、1 文字ずつ決める。
+                fixed = pending
+                    .chars()
+                    .map(|c| romaji::finish(c.encode_utf8(&mut [0; 4])))
+                    .collect();
+            }
+            typed.extend(fixed.chars().map(|c| (c, false)));
             pending.clear();
         };
         for cell in &self.cells {
@@ -243,6 +252,24 @@ mod tests {
         assert_eq!(view(&composition), "かｎ|");
         assert_eq!(composition.committed(), "かん");
         assert_eq!(typed("kank").committed(), "かんｋ");
+    }
+
+    #[test]
+    fn committed_pending_letters_joined_by_moving_the_cursor_keep_their_count() {
+        // 「n」の左に「x」を入れると、ひらがなになる前の英字が「xn」と並ぶ。続けて打つと「ん」になる並びである。
+        let mut composition = typed("n");
+        composition.move_left();
+        composition.insert('x');
+        assert_eq!(view(&composition), "ｘ|ｎ");
+        assert_eq!(composition.committed(), "ｘん");
+        assert_eq!(composition.reading(), "xん");
+
+        let mut composition = typed("kan");
+        composition.move_left();
+        composition.insert('n');
+        assert_eq!(view(&composition), "かｎ|ｎ");
+        assert_eq!(composition.committed(), "かんん");
+        assert_eq!(composition.reading(), "かんん");
     }
 
     #[test]

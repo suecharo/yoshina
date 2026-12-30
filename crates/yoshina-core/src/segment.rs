@@ -1,5 +1,7 @@
 //! 表記を文節に分けて、文節ごとの読みを求める。辞書は使わない。
 
+use std::ops::Range;
+
 /// 文節。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
@@ -317,10 +319,161 @@ pub fn drop_added_marks(reading: &str, surface: &str) -> String {
     }
 }
 
+/// 表記の中の、半角の数字の並びの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigitRun {
+    /// 読みに打った数字。読みの中の同じ数字に当たる。
+    Typed,
+    /// model がかなから作った数字。読みの 1 文字以上に当たる。
+    Made,
+    /// model が足した数字。読みのどの文字にも当たらない。
+    Added,
+}
+
+/// 表記の中の、半角の数字の並びを、範囲（byte）と種類の組で返す。左から順に並ぶ。
+///
+/// 読みを表記に当てられないときは、空を返す。
+fn digit_runs(reading: &str, surface: &str) -> Vec<(Range<usize>, DigitRun)> {
+    if !surface.bytes().any(|b| b.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let reading_chars: Vec<char> = reading.chars().collect();
+    let surface_chars: Vec<char> = surface.chars().collect();
+    let kinds = kinds(&surface_chars);
+    let Some(positions) = align(&reading_chars, &surface_chars, &kinds) else {
+        return Vec::new();
+    };
+    // 読みに打った文字か。読みの中の同じ文字に当たっている。
+    let typed = |index: usize| {
+        positions[index + 1] == positions[index] + 1
+            && reading_chars[positions[index]] == surface_chars[index]
+    };
+    let mut runs = Vec::new();
+    let mut at = 0;
+    let mut index = 0;
+    while index < surface_chars.len() {
+        if !surface_chars[index].is_ascii_digit() {
+            at += surface_chars[index].len_utf8();
+            index += 1;
+            continue;
+        }
+        let first = index;
+        while index < surface_chars.len() && surface_chars[index].is_ascii_digit() {
+            index += 1;
+        }
+        let kind = if (first..index).any(typed) {
+            DigitRun::Typed
+        } else if positions[index] > positions[first] {
+            DigitRun::Made
+        } else {
+            DigitRun::Added
+        };
+        // 半角の数字は、1 文字が 1 byte である。
+        runs.push((at..at + (index - first), kind));
+        at += index - first;
+    }
+    runs
+}
+
+/// 表記の中の、model がかなから作った半角の数字の並びを、範囲（byte）で返す。左から順に並ぶ。
+///
+/// 読みに打った数字と、model が足した、読みのどの文字にも当たらない数字は、入らない。
+pub(crate) fn made_digits(reading: &str, surface: &str) -> Vec<Range<usize>> {
+    digit_runs(reading, surface)
+        .into_iter()
+        .filter(|&(_, kind)| kind == DigitRun::Made)
+        .map(|(range, _)| range)
+        .collect()
+}
+
+/// 表記の中に、model が足した、読みのどの文字にも当たらない半角の数字があるか。
+///
+/// model は、直前の文の語をくり返して、読みに無い数字を足すことがある（「1かい」が「1回1回」）。
+pub(crate) fn adds_digits(reading: &str, surface: &str) -> bool {
+    digit_runs(reading, surface)
+        .iter()
+        .any(|&(_, kind)| kind == DigitRun::Added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// 範囲が 1 つの並び。
+    fn one(start: usize, end: usize) -> Vec<Range<usize>> {
+        vec![Range { start, end }]
+    }
+
+    #[test]
+    fn made_digits_digits_made_from_kana_are_found() {
+        assert_eq!(made_digits("いっかい", "1回"), one(0, 1));
+        assert_eq!(made_digits("ひゃくえん", "100円"), one(0, 3));
+        assert_eq!(made_digits("もういっかいやる", "もう1回やる"), one(6, 7));
+        assert_eq!(
+            made_digits("じゅうにがつさんじゅうにち", "12月30日"),
+            [0..2, 5..7]
+        );
+    }
+
+    #[test]
+    fn made_digits_typed_digits_are_not_found() {
+        assert_eq!(made_digits("1かい", "1回"), []);
+        assert_eq!(made_digits("100えん", "100円"), []);
+        assert_eq!(made_digits("だい3しょう", "第3章"), []);
+        // 数字が無い表記と、全角の数字。
+        assert_eq!(made_digits("いっかい", "一回"), []);
+        assert_eq!(made_digits("いっかい", "１回"), []);
+        assert_eq!(made_digits("", ""), []);
+    }
+
+    #[test]
+    fn adds_digits_digits_that_match_no_reading_are_found() {
+        // model が、直前の文の語をくり返して、読みに無い数字を足した表記。
+        assert!(adds_digits("1かい", "1回1回"));
+        assert!(adds_digits("4かい", "4回4回"));
+        assert!(adds_digits("ごにん", "5人3人"));
+        assert!(adds_digits("かい", "回1回"));
+        assert!(adds_digits("1かい", "1回2"));
+    }
+
+    #[test]
+    fn adds_digits_typed_digits_and_digits_made_from_kana_are_not_added() {
+        for (reading, surface) in [
+            ("1かい", "1回"),
+            ("いっかい", "1回"),
+            ("いっこ", "1個"),
+            ("ふたり", "2人"),
+            ("みっか", "3日"),
+            ("よっか", "4日"),
+            ("はつか", "20日"),
+            ("とおか", "10日"),
+            ("ついたち", "1日"),
+            ("ひゃくえん", "100円"),
+            ("ひゃくぱーせんと", "100%"),
+            ("じゅうにがつさんじゅうにち", "12月30日"),
+            ("3がつみっか", "3月3日"),
+            ("だいいち", "第1"),
+            ("いっかい", "一回"),
+            ("きょう", "今日"),
+            ("", ""),
+        ] {
+            assert!(!adds_digits(reading, surface), "{reading} {surface}");
+        }
+    }
+
+    #[test]
+    fn made_digits_digits_that_match_no_reading_are_not_made_from_kana() {
+        assert_eq!(made_digits("1かい", "1回1回"), []);
+        assert_eq!(made_digits("かい", "回1回"), []);
+    }
+
+    #[test]
+    fn made_digits_typed_and_made_digits_are_told_apart_by_the_position_in_the_reading() {
+        assert_eq!(made_digits("3がつみっか", "3月3日"), one(4, 5));
+        assert_eq!(made_digits("みっか3じ", "3日3時"), one(0, 1));
+        assert_eq!(made_digits("3がつ3か", "3月3日"), []);
+    }
 
     /// 文節を「表記（読み）」の形で並べる。
     fn split(reading: &str, surface: &str) -> Vec<String> {
