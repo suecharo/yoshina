@@ -5,10 +5,13 @@ mod keymap;
 use std::ffi::{CStr, CString, c_char};
 use std::ops::Range;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use yoshina_core::date::Date;
+use yoshina_core::learning::Learning;
 use yoshina_core::model::NoModel;
 use yoshina_core::session::{Context, Response, Session};
+use yoshina_core::store::learning_dir;
 use yoshina_zenz::Zenz;
 
 pub use keymap::key_event;
@@ -18,9 +21,35 @@ pub struct YoshinaModel {
     zenz: Zenz,
 }
 
-/// 直前の文。process に 1 つ作る。
+/// 直前の文と、学習で覚えた内容。process に 1 つ作る。
 pub struct YoshinaContext {
     context: Context,
+    learning: Learning,
+}
+
+impl YoshinaContext {
+    /// 直前の文も、覚えた内容も無い状態を作る。file には書かない。
+    fn empty() -> Self {
+        YoshinaContext {
+            context: Context::new(),
+            learning: Learning::new(),
+        }
+    }
+
+    /// 直前の文が空で、`dir` の file から、覚えた内容を読んだ状態を作る。
+    fn open(dir: &Path) -> Self {
+        YoshinaContext {
+            context: Context::new(),
+            learning: Learning::open(dir, now()),
+        }
+    }
+}
+
+/// 今の日時。1970-01-01 から数えた秒である。
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// 入力先 1 つぶんの入力の状態と、最後に返した文字。
@@ -217,15 +246,15 @@ pub unsafe extern "C" fn yoshina_model_free(model: *mut YoshinaModel) {
     }
 }
 
-/// 直前の文を作る。`yoshina_context_free` で消す。
+/// 直前の文と、学習で覚えた内容を作る。`yoshina_context_free` で消す。
+///
+/// 学習で覚えた内容は、学習の data を置く dir の file から読む。
 #[unsafe(no_mangle)]
 pub extern "C" fn yoshina_context_new() -> *mut YoshinaContext {
-    Box::into_raw(Box::new(YoshinaContext {
-        context: Context::new(),
-    }))
+    Box::into_raw(Box::new(YoshinaContext::open(&learning_dir())))
 }
 
-/// 直前の文を消す。
+/// 直前の文と、学習で覚えた内容を消す。file は消さない。
 ///
 /// # Safety
 ///
@@ -246,6 +275,8 @@ pub unsafe extern "C" fn yoshina_context_free(context: *mut YoshinaContext) {
 pub unsafe extern "C" fn yoshina_context_clear(context: *mut YoshinaContext) {
     if let Some(context) = unsafe { context.as_mut() } {
         context.context.clear();
+        // 前面の app が変わった後の backspace は、確定した文字を消すとは限らない。
+        context.learning.settle();
     }
 }
 
@@ -270,7 +301,7 @@ pub unsafe extern "C" fn yoshina_session_free(session: *mut YoshinaSession) {
 /// key を 1 つ処理する。変換するときと、候補を作るときに、`model` を使う。
 ///
 /// `model` が NULL のときは、読みをそのまま表記にする。
-/// `context` は直前の文で、変換に使い、確定した文字を後ろに足す。NULL のときは、直前の文が無いものとして変換する。
+/// `context` は直前の文と、学習で覚えた内容である。変換に使い、確定した文字を覚える。NULL のときは、直前の文も、覚えた内容も無いものとして変換する。
 /// `today` は今日の日付で、日付の候補に使う。暦に無い日付のときは、日付の候補を作らない。
 ///
 /// # Safety
@@ -301,14 +332,17 @@ pub unsafe extern "C" fn yoshina_session_handle_key(
     session
         .session
         .set_today(Date::new(today.year, today.month, today.day));
-    let mut no_context = Context::new();
-    let context = match unsafe { context.as_mut() } {
-        Some(context) => &mut context.context,
-        None => &mut no_context,
-    };
+    let mut no_context = YoshinaContext::empty();
+    let context = unsafe { context.as_mut() }.unwrap_or(&mut no_context);
+    let YoshinaContext { context, learning } = context;
+    learning.set_now(now());
     let response = match unsafe { model.as_mut() } {
-        Some(model) => session.session.handle_key(event, &mut model.zenz, context),
-        None => session.session.handle_key(event, &mut NoModel, context),
+        Some(model) => session
+            .session
+            .handle_key(event, &mut model.zenz, context, learning),
+        None => session
+            .session
+            .handle_key(event, &mut NoModel, context, learning),
     };
     session.respond(response)
 }
@@ -327,12 +361,12 @@ pub unsafe extern "C" fn yoshina_session_commit(
     let Some(session) = (unsafe { session.as_mut() }) else {
         return empty_response();
     };
-    let mut no_context = Context::new();
-    let context = match unsafe { context.as_mut() } {
-        Some(context) => &mut context.context,
-        None => &mut no_context,
-    };
-    let response = session.session.commit(context);
+    let mut no_context = YoshinaContext::empty();
+    let context = unsafe { context.as_mut() }.unwrap_or(&mut no_context);
+    context.learning.set_now(now());
+    let response = session
+        .session
+        .commit(&mut context.context, &mut context.learning);
     session.respond(response)
 }
 
@@ -444,9 +478,18 @@ mod tests {
 
     impl Handle {
         fn new() -> Self {
+            // test は、学習の data を置く dir の file を、読み書きしない。
             Handle {
                 session: std::cell::Cell::new(yoshina_session_new()),
-                context: yoshina_context_new(),
+                context: Box::into_raw(Box::new(YoshinaContext::empty())),
+            }
+        }
+
+        /// `dir` を、学習の data を置く dir として使う。
+        fn learning_in(dir: &Path) -> Self {
+            Handle {
+                session: std::cell::Cell::new(yoshina_session_new()),
+                context: Box::into_raw(Box::new(YoshinaContext::open(dir))),
             }
         }
 
@@ -1431,5 +1474,189 @@ mod tests {
                 preedit = response.preedit;
             }
         }
+    }
+
+    /// test ごとの、空の dir。値を捨てると、dir を消す。
+    struct LearningDir(std::path::PathBuf);
+
+    impl LearningDir {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("yoshina-ffi-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            LearningDir(path)
+        }
+    }
+
+    impl Drop for LearningDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn model_shows_the_chosen_surface_where_it_is_about_as_natural() {
+        let model = LoadedModel::new();
+        let dir = LearningDir::new("chosen");
+        let handle = Handle::learning_in(&dir.0);
+        let space = || handle.key_with(model.0, KEY_SPACE, " ", 0);
+        let enter = || handle.key_with(model.0, KEY_RETURN, "\r", 0);
+
+        // 「きのう」の「昨日」を、3 番目の候補の「機能」に替えて確定する。
+        assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
+        space();
+        assert_eq!(space().preedit, "機能");
+        assert_eq!(enter(), committed("機能"));
+        // 直前の文に「機能」があると、model が「機能」を作る。学習を確かめるために、直前の文を空にする。
+        handle.clear_context();
+
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+        // 2 番目の候補は、model が作った表記である。
+        let listed = space();
+        assert_eq!(listed.preedit, "昨日");
+        assert_eq!(listed.candidates[..2], ["機能", "昨日"]);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+
+        // 読みの中のほかの語から、「昨日」が合うと分かる場面では、替えない。
+        assert_eq!(
+            handle.convert(&model, "kinounoyoru"),
+            segmented(&["昨日の", "夜"], 0)
+        );
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        // 確率が近い場面では、ほかの読みでも替える。
+        assert_eq!(
+            handle.convert(&model, "kinoutuikasita").preedit,
+            "機能追加した"
+        );
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+
+        // 覚えた内容は、file から読み直せる。
+        let reopened = Handle::learning_in(&dir.0);
+        assert_eq!(reopened.convert(&model, "kinou"), converted("機能"));
+    }
+
+    #[test]
+    fn model_forgets_the_surface_changed_back_or_erased() {
+        let model = LoadedModel::new();
+        let dir = LearningDir::new("forgotten");
+        let handle = Handle::learning_in(&dir.0);
+        let space = || handle.key_with(model.0, KEY_SPACE, " ", 0);
+        let enter = || handle.key_with(model.0, KEY_RETURN, "\r", 0);
+        let learn = || {
+            handle.clear_context();
+            handle.convert(&model, "kinou");
+            space();
+            assert_eq!(space().preedit, "機能");
+            assert_eq!(enter(), committed("機能"));
+            handle.clear_context();
+        };
+
+        // 学習で替えた「機能」を、「昨日」に戻して確定する。
+        learn();
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+        assert_eq!(space().preedit, "昨日");
+        assert_eq!(enter(), committed("昨日"));
+        handle.clear_context();
+        assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+
+        // 学習で替えた「機能」を、そのまま確定して、backspace で消す。
+        learn();
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+        assert_eq!(enter(), committed("機能"));
+        assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), passed());
+        assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), passed());
+        assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
+    }
+
+    #[test]
+    fn model_shows_the_english_spelling_chosen_for_a_katakana_word() {
+        let model = LoadedModel::new();
+        let dir = LearningDir::new("english");
+        let handle = Handle::learning_in(&dir.0);
+        let space = || handle.key_with(model.0, KEY_SPACE, " ", 0);
+        let enter = || handle.key_with(model.0, KEY_RETURN, "\r", 0);
+
+        assert_eq!(handle.convert(&model, "komitto"), converted("コミット"));
+        assert_eq!(space().preedit, "commit");
+        assert_eq!(enter(), committed("commit"));
+        handle.clear_context();
+        assert_eq!(handle.convert(&model, "komitto"), converted("commit"));
+        assert_eq!(enter(), committed("commit"));
+        handle.clear_context();
+        assert_eq!(
+            handle.convert(&model, "komittomesse-jiwo").preedit,
+            "コミットメッセージを"
+        );
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        assert_eq!(
+            handle.convert(&model, "atarasiikomitto").preedit,
+            "新しい commit"
+        );
+    }
+
+    #[test]
+    fn context_opened_in_a_dir_records_the_commits_there() {
+        let dir = LearningDir::new("record");
+        let handle = Handle::learning_in(&dir.0);
+        handle.type_keys("desu");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("です"));
+        let records: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].ends_with("\t\tです\t\t\tです\n"), "{records:?}");
+    }
+
+    #[test]
+    fn model_lists_the_surface_converted_without_the_context() {
+        // 直前の文に「機能」があると、model は「きのう」を「機能」にして、「昨日」を候補に出さない。
+        let model = LoadedModel::new();
+        let handle = Handle::new();
+        handle.convert(&model, "kinou");
+        handle.key_with(model.0, KEY_SPACE, " ", 0);
+        assert_eq!(handle.key_with(model.0, KEY_SPACE, " ", 0).preedit, "機能");
+        assert_eq!(
+            handle.key_with(model.0, KEY_RETURN, "\r", 0),
+            committed("機能")
+        );
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+        let listed = handle.key_with(model.0, KEY_SPACE, " ", 0);
+        assert_eq!(listed.preedit, "昨日");
+        assert_eq!(listed.candidates[..2], ["機能", "昨日"]);
+    }
+
+    #[test]
+    fn model_keeps_the_chosen_surface_erased_right_after_the_commit() {
+        let model = LoadedModel::new();
+        let dir = LearningDir::new("erased");
+        let handle = Handle::learning_in(&dir.0);
+        // 「いい」を「良い」に替えて確定して、backspace で消す。
+        assert_eq!(handle.convert(&model, "ii"), converted("いい"));
+        let mut shown = String::new();
+        for _ in 0..8 {
+            shown = handle.key_with(model.0, KEY_SPACE, " ", 0).preedit;
+            if shown == "良い" {
+                break;
+            }
+        }
+        assert_eq!(shown, "良い");
+        assert_eq!(
+            handle.key_with(model.0, KEY_RETURN, "\r", 0),
+            committed("良い")
+        );
+        assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), passed());
+        assert_eq!(handle.key(KEY_DELETE, "\u{7f}", 0), passed());
+        // 自分で選んだ表記は、消しても覚えている。
+        assert_eq!(handle.convert(&model, "ii"), converted("良い"));
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        handle.key(KEY_ESCAPE, "\u{1b}", 0);
+        assert_eq!(handle.convert(&model, "iikanji").preedit, "良い感じ");
     }
 }

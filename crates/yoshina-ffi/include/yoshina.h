@@ -10,9 +10,9 @@
 // 読み込んだ model。
 typedef struct YoshinaModel YoshinaModel;
 
-// 直前の文。process に 1 つ作る。
+// 直前の文と、学習で覚えた内容。process に 1 つ作る。
 // macOS は、入力ソースが切り替わるたびに、入力先の入力の状態を作り直させる。
-// 直前の文は、入力の状態を作り直しても残るように、入力の状態の外に持つ。
+// 直前の文と、学習で覚えた内容は、入力の状態を作り直しても残るように、入力の状態の外に持つ。
 typedef struct YoshinaContext YoshinaContext;
 
 // 入力先 1 つぶんの入力の状態。
@@ -55,8 +55,10 @@ YoshinaModel *yoshina_model_load(char *error, size_t error_size);
 
 void yoshina_model_free(YoshinaModel *model);
 
+// 直前の文が空で、学習の data を置く dir の file から、覚えた内容を読んだ状態を作る。
 YoshinaContext *yoshina_context_new(void);
 
+// file は消さない。
 void yoshina_context_free(YoshinaContext *context);
 
 // 直前の文を空にする。前面の app が変わった後に、次の key を渡す前に呼ぶ。
@@ -68,7 +70,8 @@ void yoshina_session_free(YoshinaSession *session);
 
 // key を 1 つ処理する。変換するときと、候補を作るときに、model を使う。
 // model が NULL のときは、読みをそのまま表記にする。同じ model を、2 つの thread から同時に渡さない。
-// context は直前の文で、変換に使い、確定した文字を後ろに足す。NULL のときは、直前の文が無いものとして変換する。
+// context は、直前の文と、学習で覚えた内容である。変換に使い、確定した文字を覚える。
+// NULL のときは、直前の文も、覚えた内容も無いものとして変換する。
 // 同じ context を、2 つの thread から同時に渡さない。
 // key_code は NSEvent の keyCode、text は NSEvent の characters（UTF-8）、
 // modifiers は NSEvent の modifierFlags の値である。

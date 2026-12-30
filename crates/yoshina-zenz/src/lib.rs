@@ -166,6 +166,51 @@ impl Zenz {
     }
 }
 
+impl Zenz {
+    /// prompt の続きが、`surfaces` のそれぞれの表記になる確率の、対数を返す。終わりの token の確率を含む。
+    ///
+    /// prompt と表記の token の合計が、model が一度に扱える長さを超えると、`ModelError::TooLong` を返す。
+    pub fn score(&self, prompt: &str, surfaces: &[&str]) -> Result<Vec<f64>, ModelError> {
+        let prompt = self.tokenizer.encode(prompt);
+        let Some((last, head)) = prompt.split_last() else {
+            return Ok(vec![0.0; surfaces.len()]);
+        };
+        if surfaces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let room = self.network.context_length().saturating_sub(prompt.len());
+
+        // prompt の計算は 1 回だけ行い、表記ごとに状態を複製する。
+        let mut prompt_state = self.network.new_state();
+        let mut prompt_logits = vec![0.0f32; self.network.vocab_size()];
+        for &token in head {
+            self.network.step(&mut prompt_state, token, None);
+        }
+        self.network
+            .step(&mut prompt_state, *last, Some(&mut prompt_logits));
+
+        let mut scores = Vec::with_capacity(surfaces.len());
+        let mut logits = vec![0.0f32; prompt_logits.len()];
+        for surface in surfaces {
+            let tokens = self.tokenizer.encode(surface);
+            // 表記の token と、終わりの token が入る長さが要る。
+            if tokens.len() >= room {
+                return Err(ModelError::TooLong);
+            }
+            let mut state = prompt_state.clone();
+            logits.copy_from_slice(&prompt_logits);
+            let mut total = 0.0;
+            for &token in &tokens {
+                total += log_prob(&logits, token as usize);
+                self.network.step(&mut state, token, Some(&mut logits));
+            }
+            total += log_prob(&logits, self.tokenizer.eos() as usize);
+            scores.push(total);
+        }
+        Ok(scores)
+    }
+}
+
 /// beam search の途中の表記。
 struct Beam {
     state: State,
@@ -334,6 +379,16 @@ impl Model for Zenz {
         Ok(self
             .generate(&build_prompt(context, &reading), max_new_tokens)?
             .text)
+    }
+
+    fn log_probs(
+        &mut self,
+        context: &str,
+        reading: &str,
+        surfaces: &[&str],
+    ) -> Result<Vec<f64>, ModelError> {
+        let reading = remove_control_chars(reading);
+        self.score(&build_prompt(context, &reading), surfaces)
     }
 }
 

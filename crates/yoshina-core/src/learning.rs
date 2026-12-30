@@ -1,0 +1,1786 @@
+//! 学習。ユーザーが候補から選んで確定した表記を覚えて、次に変換で表示する表記を替える。
+//!
+//! 覚えた表記に替えるかは、model が付ける確率で決める。model が作った表記の対数確率から、
+//! 覚えた表記に替えた表記の対数確率を引いた値を、「確率の差」と呼ぶ。
+//! 差が大きいほど、model から見て、替えた表記が、その場面に合わない。
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::english;
+use crate::model::{CONTEXT_CHARS, Model};
+use crate::segment::Segment;
+use crate::store::{RecordSegment, Store};
+
+/// 同じ読みの文節を替えるときに、ユーザーが前にその表記を選んだ場面の確率の差に足す幅。
+///
+/// 差が、前に選んだ場面の差にこの幅を足した値までの場面を、同じくらい自然な場面とする。
+const READING_MARGIN: f64 = 1.0;
+/// ほかの読みの中の同じ語を替えるときの、確率の差の上限。
+///
+/// かなと漢字の違いは、差がこの値までに多い。同じ読みの別の語は、差がもっと大きい。
+const PAIR_LIMIT: f64 = 2.0;
+/// 1 回の変換で、model に確率を計算させる、覚えた表記の数の上限。
+///
+/// 確率の計算は、覚えた表記 1 つにつき、変換 1 回に近い時間がかかる。
+const MAX_SCORED: usize = 4;
+/// 読みごとに覚えておく、出来事の数の上限。
+///
+/// 替えるかは、新しい出来事で決まる。古い出来事を残すと、起動のときに読む行が増える。
+const MAX_EVENTS: usize = 8;
+/// 表記の中の違う部分として覚える文字列の、文字数の上限。
+const MAX_PAIR_CHARS: usize = 10;
+/// 覚えた内容を残す秒数。1 年である。
+pub const KEEP_SECONDS: u64 = 365 * 24 * 60 * 60;
+/// 覚える出来事の数の上限。超えた分は、起動のときに、古い順に消す。
+///
+/// 覚えた内容は、起動のときにすべて memory に読むので、memory の使用量と起動の時間が、出来事の数に比例する。
+const MAX_LEARNED: usize = 100_000;
+/// 覚えた内容の file を書き直すかを決める、行の数。
+///
+/// file の行の数が、覚えている出来事の数の 2 倍と、この数の合計を超えたら、書き直す。
+const REWRITE_SLACK: usize = 1000;
+
+/// 覚える出来事。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// 読みが `reading` の文節で、ユーザーが、`surface` を選んだ（`chosen`）か、選ばなかった。
+    /// `gap` は、その場面の確率の差である。
+    Reading {
+        reading: String,
+        surface: String,
+        gap: f64,
+        chosen: bool,
+    },
+    /// model が作った表記の中の `from` を、ユーザーが、`to` に替えた（`chosen`）か、替えなかった。
+    Pair {
+        from: String,
+        to: String,
+        chosen: bool,
+    },
+    /// カタカナの語 `word` を、ユーザーが、英語のつづり `spelling` で確定した。
+    /// `spelling` が空のときは、カタカナで確定した。`spaced` は、隣のかなと漢字の間に空白を入れた表記かである。
+    English {
+        word: String,
+        spelling: String,
+        spaced: bool,
+    },
+}
+
+/// 覚えた表記のもとになった決まり。
+#[derive(Debug, Clone, PartialEq)]
+enum Rule {
+    /// 同じ読みの文節。
+    Reading,
+    /// 表記の中の違う部分。
+    Pair { from: String, to: String },
+    /// カタカナの語の、英語のつづり。
+    English { word: String },
+}
+
+/// 変換のときに調べた、覚えた表記。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Considered {
+    /// 覚えた表記に替えた、文節の表記。
+    pub surface: String,
+    /// その場面の確率の差。英語のつづりは、確率を計算しないので 0 である。
+    pub gap: f64,
+    /// 変換で表示する表記にしたか。
+    pub fired: bool,
+    rule: Rule,
+}
+
+impl Considered {
+    /// ユーザーが、この表記を選ばなかったときに覚える出来事。
+    fn refused(&self, reading: &str) -> Event {
+        match &self.rule {
+            Rule::Reading => Event::Reading {
+                reading: reading.to_owned(),
+                surface: self.surface.clone(),
+                gap: self.gap,
+                chosen: false,
+            },
+            Rule::Pair { from, to } => Event::Pair {
+                from: from.clone(),
+                to: to.clone(),
+                chosen: false,
+            },
+            Rule::English { word } => Event::English {
+                word: word.clone(),
+                spelling: String::new(),
+                spaced: true,
+            },
+        }
+    }
+}
+
+/// 変換で表示する、1 つの文節の表記。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shown {
+    /// 変換で表示する表記。model が作った表記か、覚えた表記である。
+    pub surface: String,
+    /// 変換のときに調べた、覚えた表記。
+    pub considered: Vec<Considered>,
+}
+
+/// 確定した、1 つの文節。
+#[derive(Debug, Clone, Copy)]
+pub struct Confirmed<'a> {
+    pub reading: &'a str,
+    /// model が作った表記。
+    pub model: &'a str,
+    /// 変換で表示した表記。
+    pub shown: &'a str,
+    /// ユーザーが確定した表記。
+    pub confirmed: &'a str,
+    /// 変換のときに調べた、覚えた表記。`Learning::apply` が返した値である。
+    pub considered: &'a [Considered],
+    /// 覚えてよい表記か。日付の候補、全角にした候補、打ったままの読みは、覚えない。
+    pub learnable: bool,
+}
+
+/// 読みごとに覚える、1 つの出来事。
+#[derive(Debug, Clone, PartialEq)]
+struct ReadingEvent {
+    time: u64,
+    surface: String,
+    gap: f64,
+    chosen: bool,
+}
+
+/// 表記の中の違う部分の、替えた先の文字列と、最後の出来事。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairChoice {
+    to: String,
+    chosen: bool,
+    time: u64,
+}
+
+/// 直前の確定。確定の直後に、ユーザーが backspace で消したかを見るために持つ。
+#[derive(Debug, Clone, PartialEq)]
+struct Pending {
+    /// 確定した文字の数。
+    length: usize,
+    /// ユーザーが backspace で消した文字の数。
+    deleted: usize,
+    /// 文節ごとの、確定した文字の中の先頭の位置と、文節を消したときに覚える出来事。
+    segments: Vec<(usize, Vec<Event>)>,
+}
+
+/// 覚えた内容。process に 1 つ作り、key と一緒に、入力の状態に渡す。
+#[derive(Debug, Default)]
+pub struct Learning {
+    /// 文節の読みごとの出来事。古い順に並ぶ。
+    readings: HashMap<String, Vec<ReadingEvent>>,
+    /// model が作った文字列ごとの、替えた先の文字列。
+    pairs: HashMap<String, Vec<PairChoice>>,
+    /// カタカナの語ごとの、英語のつづり、空白を入れるか、覚えた日時。
+    english: HashMap<String, (String, bool, u64)>,
+    /// 今の日時。1970-01-01 から数えた秒である。変換の本体は時計を読まないので、呼ぶ側が設定する。
+    now: u64,
+    pending: Option<Pending>,
+    /// 直前の文の末尾のうち、確定の記録に書いてよい文字の数。
+    ///
+    /// 保存しない確定（かなが無い読み）の文字を、次の確定の直前の文として保存しないために数える。
+    clean_tail: usize,
+    store: Option<Store>,
+}
+
+fn is_hiragana(c: char) -> bool {
+    matches!(c, 'ぁ'..='ゖ' | 'ー')
+}
+
+/// かなが 1 文字でもあるか。
+fn has_kana(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ'))
+}
+
+/// 出来事から、替える確率の差の範囲を返す。返すのは、(その差までは替える, その差からは替えない) である。
+///
+/// `events` は、1 つの表記の出来事を、新しい順に並べたものである。
+/// 新しい出来事と食い違う古い出来事は、使わない。ユーザーが最後に選んだ表記に合わせるためである。
+fn interval<'a>(events: impl Iterator<Item = &'a ReadingEvent>) -> (f64, f64) {
+    let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
+    for event in events {
+        if event.chosen {
+            if event.gap < high {
+                low = low.max(event.gap);
+            }
+        } else if event.gap > low {
+            high = high.min(event.gap);
+        }
+    }
+    (low, high)
+}
+
+/// model が作った表記と、ユーザーが確定した表記の、違う部分を返す。
+///
+/// 違う部分が、ひらがな 1 文字以下のときは、隣の文字を足す。ひらがな 1 文字は、どの表記にもあるためである。
+/// 足しても、ひらがな 1 文字のままのときと、違う部分が長いときは、`None` を返す。
+pub fn unit(model: &str, confirmed: &str) -> Option<(String, String)> {
+    let a: Vec<char> = model.chars().collect();
+    let b: Vec<char> = confirmed.chars().collect();
+    let shorter = a.len().min(b.len());
+    let mut prefix = (0..shorter).take_while(|&i| a[i] == b[i]).count();
+    let mut suffix = (0..shorter - prefix)
+        .take_while(|&i| a[a.len() - 1 - i] == b[b.len() - 1 - i])
+        .count();
+    let weak = |part: &[char]| part.len() < 2 && part.iter().all(|&c| is_hiragana(c));
+    while weak(&a[prefix..a.len() - suffix]) {
+        if suffix > 0 && is_hiragana(a[a.len() - suffix]) {
+            suffix -= 1;
+        } else if prefix > 0 {
+            prefix -= 1;
+        } else {
+            return None;
+        }
+    }
+    let from: String = a[prefix..a.len() - suffix].iter().collect();
+    let to: String = b[prefix..b.len() - suffix].iter().collect();
+    let short = a.len() - suffix - prefix <= MAX_PAIR_CHARS;
+    (short && !to.is_empty() && from != to).then_some((from, to))
+}
+
+impl Learning {
+    /// 何も覚えていない状態を作る。file には書かない。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `dir` の file から、覚えた内容を読む。確定と、覚えた内容を、`dir` の file に足していく。
+    ///
+    /// `now` から 1 年より前の、確定の記録の file と、覚えた内容を消す。
+    /// dir を作れないときは、file に書かずに、memory の中だけで覚える。
+    pub fn open(dir: &Path, now: u64) -> Self {
+        Self::open_limited(dir, now, MAX_LEARNED)
+    }
+
+    /// `open` と同じ。覚える出来事を、新しい `limit` 個までにする。
+    fn open_limited(dir: &Path, now: u64, limit: usize) -> Self {
+        let mut learning = Learning {
+            now,
+            ..Self::default()
+        };
+        let Ok(store) = Store::open(dir) else {
+            return learning;
+        };
+        let lines = store.load(now, |time, event| learning.learn(time, event));
+        store.remove_old_records(now);
+        if learning.count() > limit {
+            // 古い出来事を消して、新しい `limit` 個を覚え直す。
+            let mut events = learning.events();
+            events.drain(..events.len() - limit);
+            learning.readings.clear();
+            learning.pairs.clear();
+            learning.english.clear();
+            for (time, event) in &events {
+                learning.learn(*time, event.clone());
+            }
+            let _ = store.rewrite(&events);
+        } else if lines > learning.count() * 2 + REWRITE_SLACK {
+            let _ = store.rewrite(&learning.events());
+        }
+        learning.store = Some(store);
+        learning
+    }
+
+    /// 今の日時を設定する。呼ぶ側が、key を渡す前に設定する。
+    pub fn set_now(&mut self, now: u64) {
+        self.now = now;
+    }
+
+    /// 覚えている出来事の数。
+    fn count(&self) -> usize {
+        let readings: usize = self.readings.values().map(Vec::len).sum();
+        let pairs: usize = self.pairs.values().map(Vec::len).sum();
+        readings + pairs + self.english.len()
+    }
+
+    /// 覚えている出来事を、古い順に返す。
+    fn events(&self) -> Vec<(u64, Event)> {
+        let mut events = Vec::new();
+        for (reading, list) in &self.readings {
+            for event in list {
+                events.push((
+                    event.time,
+                    Event::Reading {
+                        reading: reading.clone(),
+                        surface: event.surface.clone(),
+                        gap: event.gap,
+                        chosen: event.chosen,
+                    },
+                ));
+            }
+        }
+        for (from, list) in &self.pairs {
+            for choice in list {
+                events.push((
+                    choice.time,
+                    Event::Pair {
+                        from: from.clone(),
+                        to: choice.to.clone(),
+                        chosen: choice.chosen,
+                    },
+                ));
+            }
+        }
+        for (word, (spelling, spaced, time)) in &self.english {
+            events.push((
+                *time,
+                Event::English {
+                    word: word.clone(),
+                    spelling: spelling.clone(),
+                    spaced: *spaced,
+                },
+            ));
+        }
+        events.sort_by_key(|(time, _)| *time);
+        events
+    }
+
+    /// 出来事を、memory の中に覚える。
+    fn learn(&mut self, time: u64, event: Event) {
+        match event {
+            Event::Reading {
+                reading,
+                surface,
+                gap,
+                chosen,
+            } => {
+                let list = self.readings.entry(reading).or_default();
+                list.push(ReadingEvent {
+                    time,
+                    surface,
+                    gap,
+                    chosen,
+                });
+                if list.len() > MAX_EVENTS {
+                    list.remove(0);
+                }
+            }
+            Event::Pair { from, to, chosen } => {
+                let list = self.pairs.entry(from).or_default();
+                match list.iter_mut().find(|choice| choice.to == to) {
+                    Some(choice) => {
+                        choice.chosen = chosen;
+                        choice.time = time;
+                    }
+                    None => list.push(PairChoice { to, chosen, time }),
+                }
+            }
+            Event::English {
+                word,
+                spelling,
+                spaced,
+            } => {
+                if spelling.is_empty() {
+                    self.english.remove(&word);
+                } else {
+                    self.english.insert(word, (spelling, spaced, time));
+                }
+            }
+        }
+    }
+
+    /// 出来事を覚えて、覚えた内容の file に足す。
+    fn remember(&mut self, event: Event) {
+        if let Some(store) = &self.store {
+            let _ = store.append_event(self.now, &event);
+        }
+        self.learn(self.now, event);
+    }
+
+    /// 読みが `reading` の文節で、ユーザーが前に選んだ表記のうち、`model` と違う、一番新しい表記を返す。
+    ///
+    /// 返すのは、表記、替える確率の差の範囲、選んだ日時である。
+    fn remembered(&self, reading: &str, model: &str) -> Option<(String, f64, f64, u64)> {
+        let events = self.readings.get(reading)?;
+        let mut seen: Vec<&str> = Vec::new();
+        for event in events.iter().rev() {
+            if !event.chosen || event.surface == model || seen.contains(&event.surface.as_str()) {
+                continue;
+            }
+            seen.push(&event.surface);
+            let same = events
+                .iter()
+                .rev()
+                .filter(|one| one.surface == event.surface);
+            let (low, high) = interval(same);
+            if low > f64::NEG_INFINITY {
+                return Some((event.surface.clone(), low, high, event.time));
+            }
+        }
+        None
+    }
+
+    /// `surface` の中にある、ユーザーが最後に替えた文字列を返す。返すのは、替える前、替えた先、替えた日時である。
+    ///
+    /// 表記のすべての位置から、`MAX_PAIR_CHARS` 文字までの部分を引く。覚えた文字列の数で、時間が変わらない。
+    fn replaced_in(&self, surface: &str) -> Vec<(&str, &str, u64)> {
+        let mut found: Vec<(&str, &str, u64)> = Vec::new();
+        if self.pairs.is_empty() {
+            return found;
+        }
+        let ends: Vec<usize> = surface
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([surface.len()])
+            .collect();
+        for (i, &start) in ends.iter().enumerate() {
+            for &end in ends.iter().skip(i + 1).take(MAX_PAIR_CHARS) {
+                let Some((from, choices)) = self.pairs.get_key_value(&surface[start..end]) else {
+                    continue;
+                };
+                for choice in choices.iter().filter(|choice| choice.chosen) {
+                    if found.iter().all(|&(f, t, _)| (f, t) != (from, &choice.to)) {
+                        found.push((from, &choice.to, choice.time));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// 変換で表示する表記を、文節ごとに決める。
+    ///
+    /// `segments` は、model が作った表記を分けた文節で、`reading` は、文節の読みをつないだ読みである。
+    /// 覚えた表記があると、model に、model が作った表記と、覚えた表記に替えた表記の確率を計算させて、替えるかを決める。
+    pub fn apply(
+        &self,
+        model: &mut dyn Model,
+        context: &str,
+        reading: &str,
+        segments: &[Segment],
+    ) -> Vec<Shown> {
+        let mut shown: Vec<Shown> = segments
+            .iter()
+            .map(|segment| Shown {
+                surface: segment.surface.clone(),
+                considered: Vec::new(),
+            })
+            .collect();
+
+        struct Alternative {
+            index: usize,
+            surface: String,
+            rule: Rule,
+            time: u64,
+            low: f64,
+            high: f64,
+            /// 同じ読みの文節の表記が、ユーザーが最後に替えた、表記の中の違う部分を替えた表記でもあるか。
+            paired: bool,
+        }
+        let mut alternatives: Vec<Alternative> = Vec::new();
+        for (index, segment) in segments.iter().enumerate() {
+            // 英語のつづりは、model が作る表記ではないので、確率を計算せずに、最後に確定した形にする。
+            if let Some(word) = english::katakana_word(&segment.surface)
+                && let Some((spelling, spaced, _)) = self.english.get(word)
+            {
+                let left: String = shown[..index]
+                    .iter()
+                    .map(|one| one.surface.as_str())
+                    .collect();
+                let right = segments
+                    .get(index + 1)
+                    .map_or("", |next| next.surface.as_str());
+                let spelled = english::spelled(&segment.surface, spelling, *spaced, &left, right);
+                if let Some(surface) = spelled {
+                    shown[index].surface = surface.clone();
+                    shown[index].considered.push(Considered {
+                        surface,
+                        gap: 0.0,
+                        fired: true,
+                        rule: Rule::English {
+                            word: word.to_owned(),
+                        },
+                    });
+                    continue;
+                }
+            }
+            if let Some((surface, low, high, time)) =
+                self.remembered(&segment.reading, &segment.surface)
+            {
+                alternatives.push(Alternative {
+                    index,
+                    surface,
+                    rule: Rule::Reading,
+                    time,
+                    low,
+                    high,
+                    paired: false,
+                });
+            }
+            for (from, to, time) in self.replaced_in(&segment.surface) {
+                let surface = segment.surface.replace(from, to);
+                let listed = alternatives
+                    .iter_mut()
+                    .find(|one| one.index == index && one.surface == surface);
+                match listed {
+                    Some(one) => one.paired = true,
+                    None => alternatives.push(Alternative {
+                        index,
+                        surface,
+                        rule: Rule::Pair {
+                            from: from.to_owned(),
+                            to: to.to_owned(),
+                        },
+                        time,
+                        low: f64::NEG_INFINITY,
+                        high: f64::INFINITY,
+                        paired: true,
+                    }),
+                }
+            }
+        }
+        if alternatives.is_empty() {
+            return shown;
+        }
+        // 同じ読みの文節の表記を先に、新しい順に調べる。
+        alternatives.sort_by(|a, b| {
+            let first = |one: &Alternative| one.rule == Rule::Reading;
+            first(b).cmp(&first(a)).then(b.time.cmp(&a.time))
+        });
+        alternatives.truncate(MAX_SCORED);
+
+        let base: String = segments.iter().map(|one| one.surface.as_str()).collect();
+        let replaced: Vec<String> = alternatives
+            .iter()
+            .map(|alternative| {
+                segments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, segment)| {
+                        if index == alternative.index {
+                            alternative.surface.as_str()
+                        } else {
+                            segment.surface.as_str()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut surfaces = vec![base.as_str()];
+        surfaces.extend(replaced.iter().map(String::as_str));
+        let Ok(scores) = model.log_probs(context, reading, &surfaces) else {
+            return shown;
+        };
+        if scores.len() != surfaces.len() {
+            return shown;
+        }
+        for (alternative, score) in alternatives.into_iter().zip(&scores[1..]) {
+            let gap = scores[0] - score;
+            // 同じ読みの文節で、ユーザーが戻した場面より確率の差が大きい場面では、替えない。
+            let near_the_chosen = gap <= alternative.low + READING_MARGIN;
+            let close = alternative.paired && gap <= PAIR_LIMIT;
+            let allowed = match alternative.rule {
+                Rule::Reading => (near_the_chosen || close) && gap < alternative.high,
+                Rule::Pair { .. } => close,
+                Rule::English { .. } => false,
+            };
+            let one = &mut shown[alternative.index];
+            let fired = allowed && one.considered.iter().all(|other| !other.fired);
+            if fired {
+                one.surface = alternative.surface.clone();
+            }
+            one.considered.push(Considered {
+                surface: alternative.surface,
+                gap,
+                fired,
+                rule: alternative.rule,
+            });
+        }
+        shown
+    }
+
+    /// ユーザーが変換して確定した文節を覚えて、確定の記録に足す。
+    ///
+    /// `context` は、確定する前の直前の文である。`model` を渡すと、ユーザーが新しく選んだ表記の、確率の差を計算する。
+    /// `model` が無いときは、新しく選んだ表記を、同じ読みの文節の表記として覚えない。
+    pub fn commit(&mut self, model: Option<&mut dyn Model>, context: &str, segments: &[Confirmed]) {
+        self.settle();
+        let reading: String = segments.iter().map(|one| one.reading).collect();
+        let length: usize = segments
+            .iter()
+            .map(|one| one.confirmed.chars().count())
+            .sum();
+        if !has_kana(&reading) {
+            self.clean_tail = 0;
+            return;
+        }
+
+        // ユーザーが新しく選んだ表記の、確率の差を計算する。
+        let is_new = |one: &Confirmed| {
+            one.learnable
+                && one.confirmed != one.shown
+                && one.confirmed != one.model
+                && one.considered.iter().all(|c| c.surface != one.confirmed)
+        };
+        let chosen: Vec<usize> = (0..segments.len())
+            .filter(|&i| is_new(&segments[i]))
+            .collect();
+        let mut gaps: HashMap<usize, f64> = HashMap::new();
+        if let (Some(model), false) = (model, chosen.is_empty()) {
+            let whole = |replaced: Option<usize>| -> String {
+                segments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, one)| {
+                        if Some(index) == replaced {
+                            one.confirmed
+                        } else {
+                            one.model
+                        }
+                    })
+                    .collect()
+            };
+            let base = whole(None);
+            let replaced: Vec<String> = chosen.iter().map(|&index| whole(Some(index))).collect();
+            let mut surfaces = vec![base.as_str()];
+            surfaces.extend(replaced.iter().map(String::as_str));
+            if let Ok(scores) = model.log_probs(context, &reading, &surfaces)
+                && scores.len() == surfaces.len()
+            {
+                for (&index, score) in chosen.iter().zip(&scores[1..]) {
+                    let gap = scores[0] - score;
+                    if gap.is_finite() {
+                        gaps.insert(index, gap);
+                    }
+                }
+            }
+        }
+
+        let mut events: Vec<Event> = Vec::new();
+        let mut pending: Vec<(usize, Vec<Event>)> = Vec::new();
+        let mut start = 0;
+        for (index, one) in segments.iter().enumerate() {
+            let mut on_erase: Vec<Event> = Vec::new();
+            if one.learnable {
+                let left: String = segments[..index].iter().map(|s| s.confirmed).collect();
+                let right = segments.get(index + 1).map_or("", |next| next.confirmed);
+                self.observe(
+                    one,
+                    &left,
+                    right,
+                    gaps.get(&index).copied(),
+                    &mut events,
+                    &mut on_erase,
+                );
+            }
+            pending.push((start, on_erase));
+            start += one.confirmed.chars().count();
+        }
+        for event in events {
+            self.remember(event);
+        }
+        if let Some(store) = &self.store {
+            let record: Vec<RecordSegment> = segments
+                .iter()
+                .map(|one| RecordSegment {
+                    reading: one.reading,
+                    model: one.model,
+                    shown: one.shown,
+                    confirmed: one.confirmed,
+                })
+                .collect();
+            let _ = store.append_record(self.now, self.saved_context(context), &record);
+        }
+        self.clean_tail = (self.clean_tail + length).min(CONTEXT_CHARS);
+        self.pending = Some(Pending {
+            length,
+            deleted: 0,
+            segments: pending,
+        });
+    }
+
+    /// 確定した 1 つの文節から、覚える出来事と、文節を消したときに覚える出来事を作る。
+    fn observe(
+        &self,
+        one: &Confirmed,
+        left: &str,
+        right: &str,
+        gap: Option<f64>,
+        events: &mut Vec<Event>,
+        on_erase: &mut Vec<Event>,
+    ) {
+        let explicit = one.confirmed != one.shown;
+        // 学習で替えた表記を、ユーザーが別の表記にした。
+        for considered in one.considered {
+            if considered.fired && considered.surface != one.confirmed {
+                events.extend(self.refusals(one, considered));
+            }
+        }
+        let spelling = english::katakana_word(one.model).and_then(|word| {
+            let (spelling, spaced) = english::spelling_of(one.model, one.confirmed, left, right)?;
+            Some(Event::English {
+                word: word.to_owned(),
+                spelling,
+                spaced,
+            })
+        });
+        if let Some(event) = spelling {
+            if explicit {
+                events.push(event);
+            } else if let Event::English { word, .. } = event {
+                // 学習で英語のつづりにした表記を、そのまま確定した。確定の直後に消したら、カタカナに戻す。
+                on_erase.push(Event::English {
+                    word,
+                    spelling: String::new(),
+                    spaced: true,
+                });
+            }
+            return;
+        }
+        if explicit && one.confirmed != one.model {
+            // ユーザーが、model が作った表記と違う表記を選んだ。
+            // 確定の直後に消しても、覚えたままにする。消す理由が、表記とは限らないためである。
+            let known = one.considered.iter().find(|c| c.surface == one.confirmed);
+            if let Some(gap) = known.map(|c| c.gap).or(gap).filter(|gap| gap.is_finite()) {
+                events.push(Event::Reading {
+                    reading: one.reading.to_owned(),
+                    surface: one.confirmed.to_owned(),
+                    gap,
+                    chosen: true,
+                });
+            }
+            if let Some((from, to)) = unit(one.model, one.confirmed) {
+                events.push(Event::Pair {
+                    from,
+                    to,
+                    chosen: true,
+                });
+            }
+        } else if !explicit && one.shown != one.model {
+            // 学習で替えた表記を、そのまま確定した。替える場面は広げない。
+            // 確定の直後に消したら、選ばなかった場面として覚える。
+            for considered in one.considered.iter().filter(|c| c.fired) {
+                on_erase.extend(self.refusals(one, considered));
+            }
+        }
+        // model が作った表記を、そのまま確定したときは、何も覚えない。替える場面を狭めない。
+    }
+
+    /// ユーザーが、学習で替えた表記 `considered` を選ばなかったときに覚える出来事。
+    ///
+    /// 同じ表記になる、表記の中の違う部分の組も、替えなかったと覚える。組が残ると、同じ表記に、また替わるためである。
+    fn refusals(&self, one: &Confirmed, considered: &Considered) -> Vec<Event> {
+        let mut events = vec![considered.refused(one.reading)];
+        if considered.rule == Rule::Reading
+            && let Some((from, to)) = unit(one.model, &considered.surface)
+            && self.pairs.get(&from).is_some_and(|choices| {
+                choices
+                    .iter()
+                    .any(|choice| choice.to == to && choice.chosen)
+            })
+        {
+            events.push(Event::Pair {
+                from,
+                to,
+                chosen: false,
+            });
+        }
+        events
+    }
+
+    /// ユーザーが変換せずに確定した文字を、確定の記録に足す。
+    pub fn commit_plain(&mut self, context: &str, reading: &str, committed: &str) {
+        self.settle();
+        if committed.is_empty() {
+            return;
+        }
+        if !has_kana(reading) {
+            self.clean_tail = 0;
+            return;
+        }
+        if let Some(store) = &self.store {
+            let record = [RecordSegment {
+                reading,
+                model: "",
+                shown: "",
+                confirmed: committed,
+            }];
+            let _ = store.append_record(self.now, self.saved_context(context), &record);
+        }
+        self.clean_tail = (self.clean_tail + committed.chars().count()).min(CONTEXT_CHARS);
+    }
+
+    /// 直前の文のうち、確定の記録に書いてよい、末尾の部分。
+    fn saved_context<'a>(&self, context: &'a str) -> &'a str {
+        match context.char_indices().rev().nth(self.clean_tail) {
+            Some((at, c)) => &context[at + c.len_utf8()..],
+            None => context,
+        }
+    }
+
+    /// ユーザーが、読みが空のときに backspace を押して、入力先の文字を 1 文字消した。
+    pub fn erased(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.deleted += 1;
+        }
+        self.clean_tail = self.clean_tail.saturating_sub(1);
+    }
+
+    /// 直前の確定を、消したかを見る対象から外す。backspace のほかの key を処理するときに呼ぶ。
+    ///
+    /// 確定の直後に、ユーザーが、文節の全体を backspace で消していたら、その文節の表記を、選ばなかった表記として覚える。
+    /// ユーザーが、合わない表記を、消して打ち直すためである。
+    pub fn settle(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        if pending.deleted == 0 {
+            return;
+        }
+        if let Some(store) = &self.store {
+            let _ = store.append_erased(self.now, pending.deleted);
+        }
+        for (start, events) in pending.segments {
+            if pending.deleted >= pending.length - start {
+                for event in events {
+                    self.remember(event);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelError;
+    use crate::model::testing::Fake;
+    use crate::store::testing::TempDir;
+    use proptest::prelude::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// 読みをそのまま返し、表記ごとに決めた対数確率を返す test 用の model。
+    fn scoring(
+        score: fn(&str, &str, &str) -> f64,
+    ) -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        Fake::new(|_, reading| Ok(reading.to_owned())).scoring(score)
+    }
+
+    fn segment(reading: &str, surface: &str) -> Segment {
+        Segment {
+            reading: reading.to_owned(),
+            surface: surface.to_owned(),
+        }
+    }
+
+    fn surfaces(shown: &[Shown]) -> Vec<&str> {
+        shown.iter().map(|one| one.surface.as_str()).collect()
+    }
+
+    /// 1 つの文節を変換して、`confirmed` で確定する。変換で表示した表記を返す。
+    fn convert_and_commit(
+        learning: &mut Learning,
+        model: &mut dyn Model,
+        context: &str,
+        reading: &str,
+        surface: &str,
+        confirmed: Option<&str>,
+    ) -> String {
+        let shown = learning.apply(model, context, reading, &[segment(reading, surface)]);
+        let one = &shown[0];
+        learning.commit(
+            Some(model),
+            context,
+            &[Confirmed {
+                reading,
+                model: surface,
+                shown: &one.surface,
+                confirmed: confirmed.unwrap_or(&one.surface),
+                considered: &one.considered,
+                learnable: true,
+            }],
+        );
+        one.surface.clone()
+    }
+
+    /// 直前の文と表記で決まる、「昨日」と「機能」の対数確率。
+    fn kinou(context: &str, _reading: &str, surface: &str) -> f64 {
+        if !surface.contains("機能") {
+            return 0.0;
+        }
+        match context {
+            "" => -3.3,
+            "近い" => -4.0,
+            "遠い" => -6.0,
+            _ => -9.0,
+        }
+    }
+
+    #[test]
+    fn interval_newer_events_override_the_older_events_that_disagree() {
+        let event = |gap, chosen| ReadingEvent {
+            time: 0,
+            surface: String::new(),
+            gap,
+            chosen,
+        };
+        let range = |events: &[ReadingEvent]| interval(events.iter().rev());
+        assert_eq!(range(&[]), (f64::NEG_INFINITY, f64::INFINITY));
+        assert_eq!(range(&[event(3.3, true)]), (3.3, f64::INFINITY));
+        assert_eq!(
+            range(&[event(3.3, true), event(5.5, true)]),
+            (5.5, f64::INFINITY)
+        );
+        // 選んだ場面より差が大きい場面で選ばなかったことは、食い違わない。
+        assert_eq!(range(&[event(3.3, true), event(6.0, false)]), (3.3, 6.0));
+        assert_eq!(
+            range(&[event(3.3, true), event(5.5, true), event(4.0, false)]),
+            (3.3, 4.0)
+        );
+        // 同じ場面で、後から選ばなかったときは、替えなくなる。
+        assert_eq!(
+            range(&[event(3.3, true), event(3.3, false)]),
+            (f64::NEG_INFINITY, 3.3)
+        );
+        // 同じ場面で、後からもう 1 回選んだときは、また替える。
+        assert_eq!(
+            range(&[event(3.3, true), event(3.3, false), event(3.3, true)]),
+            (3.3, f64::INFINITY)
+        );
+    }
+
+    #[test]
+    fn unit_returns_the_part_that_differs() {
+        let pair = |from: &str, to: &str| Some((from.to_owned(), to.to_owned()));
+        assert_eq!(unit("昨日の", "機能の"), pair("昨日", "機能"));
+        assert_eq!(unit("欲しい", "ほしい"), pair("欲", "ほ"));
+        assert_eq!(unit("ダメ", "だめ"), pair("ダメ", "だめ"));
+        assert_eq!(unit("した方が", "したほうが"), pair("方", "ほう"));
+        // ひらがな 1 文字の違いには、右のひらがなを足す。
+        assert_eq!(unit("いい感じ", "良い感じ"), pair("いい", "良い"));
+        assert_eq!(unit("できる", "出来る"), pair("でき", "出来"));
+        // 右にひらがなが無いときは、左の文字を足す。
+        assert_eq!(unit("一覧か", "一覧化"), pair("覧か", "覧化"));
+        assert_eq!(unit("行う", "行なう"), pair("行う", "行なう"));
+        assert_eq!(unit("か", "化"), None);
+        assert_eq!(unit("昨日", "昨日"), None);
+        assert_eq!(unit("", ""), None);
+        assert_eq!(unit("昨日", ""), None);
+        let long = "漢".repeat(MAX_PAIR_CHARS + 1);
+        assert_eq!(unit(&long, "かな"), None);
+    }
+
+    #[test]
+    fn nothing_learned_shows_the_model_surface_without_scoring() {
+        let learning = Learning::new();
+        let mut model = scoring(kinou);
+        let shown = learning.apply(&mut model, "", "きのう", &[segment("きのう", "昨日")]);
+        assert_eq!(surfaces(&shown), ["昨日"]);
+        assert!(shown[0].considered.is_empty());
+        assert!(model.score_calls.is_empty());
+    }
+
+    #[test]
+    fn surface_chosen_once_is_shown_for_the_same_reading() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        let first = convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        assert_eq!(first, "昨日");
+        let shown = learning.apply(&mut model, "", "きのう", &[segment("きのう", "昨日")]);
+        assert_eq!(surfaces(&shown), ["機能"]);
+        assert!(shown[0].considered[0].fired);
+        assert!((shown[0].considered[0].gap - 3.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn remembered_surface_is_shown_only_where_it_is_about_as_natural() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        let convert = |learning: &Learning, model: &mut dyn Model, context: &str| {
+            let shown = learning.apply(model, context, "きのう", &[segment("きのう", "昨日")]);
+            shown[0].surface.clone()
+        };
+        // 差が 4.0 の場面は、選んだ場面の差（3.3）に幅を足した値までなので、替える。
+        assert_eq!(convert(&learning, &mut model, "近い"), "機能");
+        // 差が 6.0 と 9.0 の場面は、替えない。
+        assert_eq!(convert(&learning, &mut model, "遠い"), "昨日");
+        assert_eq!(convert(&learning, &mut model, "合わない"), "昨日");
+    }
+
+    #[test]
+    fn surface_changed_back_is_not_shown_again() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        // 学習で替えた「機能」を、ユーザーが「昨日」に戻して確定する。
+        let shown = convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("昨日"),
+        );
+        assert_eq!(shown, "機能");
+        let again = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(again, "昨日");
+        // もう 1 回選ぶと、また替える。
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        let last = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(last, "機能");
+    }
+
+    #[test]
+    fn accepting_the_remembered_surface_does_not_widen_where_it_is_shown() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        // 差が 4.0 の場面で、学習で替えた「機能」を、そのまま確定する。
+        for _ in 0..5 {
+            let shown =
+                convert_and_commit(&mut learning, &mut model, "近い", "きのう", "昨日", None);
+            assert_eq!(shown, "機能");
+        }
+        // 差が 4.0 の場面を覚えると、幅を足した 5.0 を超える 6.0 でも、いずれ替わってしまう。
+        let far = convert_and_commit(&mut learning, &mut model, "遠い", "きのう", "昨日", None);
+        assert_eq!(far, "昨日");
+        assert_eq!(
+            learning.readings["きのう"]
+                .iter()
+                .filter(|e| e.chosen)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn keeping_the_model_surface_narrows_where_the_remembered_surface_is_shown() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "遠い",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        // 差が 6.0 の場面で選んだので、差が 4.0 の場面でも替える。
+        let near = convert_and_commit(
+            &mut learning,
+            &mut model,
+            "近い",
+            "きのう",
+            "昨日",
+            Some("昨日"),
+        );
+        assert_eq!(near, "機能");
+        // 差が 4.0 の場面で戻したので、差が 4.0 以上の場面では替えない。
+        let far = convert_and_commit(&mut learning, &mut model, "遠い", "きのう", "昨日", None);
+        assert_eq!(far, "昨日");
+        let plain = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(plain, "昨日");
+    }
+
+    #[test]
+    fn surface_erased_right_after_the_commit_is_not_shown_again() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        // 学習で替えた「機能」を、そのまま確定して、2 文字とも消す。
+        let shown = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(shown, "機能");
+        learning.erased();
+        learning.erased();
+        learning.settle();
+        let again = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(again, "昨日");
+    }
+
+    #[test]
+    fn surface_erased_partly_or_after_another_key_is_still_shown() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        // 1 文字だけ消したときは、文節の全体を消していないので、覚えたままである。
+        convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        learning.erased();
+        learning.settle();
+        let shown = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(shown, "機能");
+        // 別の key の後に消したときも、覚えたままである。
+        learning.settle();
+        learning.erased();
+        learning.erased();
+        learning.settle();
+        let again = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(again, "機能");
+    }
+
+    #[test]
+    fn surface_chosen_and_erased_right_after_is_still_learned() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        learning.erased();
+        learning.erased();
+        learning.settle();
+        let shown = convert_and_commit(&mut learning, &mut model, "", "きのう", "昨日", None);
+        assert_eq!(shown, "機能");
+    }
+
+    #[test]
+    fn keeping_the_model_surface_learns_nothing() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "遠い",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        let before = learning.readings.clone();
+        // 差が 9.0 の場面では替えない。model が作った表記を、そのまま確定する。
+        let shown = convert_and_commit(
+            &mut learning,
+            &mut model,
+            "合わない",
+            "きのう",
+            "昨日",
+            None,
+        );
+        assert_eq!(shown, "昨日");
+        assert_eq!(learning.readings, before);
+    }
+
+    #[test]
+    fn same_reading_is_replaced_when_the_part_that_differs_allows_it() {
+        // 「いい」を「良い」に替えた場面の確率の差が小さいと、同じ読みの決まりだけでは、差が 1.6 の場面で替えない。
+        // 表記の中の違う部分の決まりは、差が 2.0 までの場面で替える。
+        fn score(context: &str, _: &str, surface: &str) -> f64 {
+            match (surface.contains("良い"), context) {
+                (false, _) => 0.0,
+                (true, "") => -0.2,
+                (true, "少し") => -1.6,
+                (true, _) => -2.5,
+            }
+        }
+        let mut learning = Learning::new();
+        let mut model = scoring(score);
+        convert_and_commit(&mut learning, &mut model, "", "いい", "いい", Some("良い"));
+        let near = convert_and_commit(&mut learning, &mut model, "少し", "いい", "いい", None);
+        assert_eq!(near, "良い");
+        let far = convert_and_commit(&mut learning, &mut model, "かなり", "いい", "いい", None);
+        assert_eq!(far, "いい");
+        // 差が 1.6 の場面で戻すと、その場面では、どちらの決まりでも替えない。
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "少し",
+            "いい",
+            "いい",
+            Some("いい"),
+        );
+        convert_and_commit(&mut learning, &mut model, "", "いい", "いい", Some("良い"));
+        let again = convert_and_commit(&mut learning, &mut model, "少し", "いい", "いい", None);
+        assert_eq!(again, "いい");
+    }
+
+    #[test]
+    fn english_spelling_chosen_and_erased_is_still_learned_but_the_shown_one_is_forgotten() {
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, _| 0.0);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "こみっと",
+            "コミット",
+            Some("commit"),
+        );
+        for _ in 0..6 {
+            learning.erased();
+        }
+        learning.settle();
+        // 学習で英語のつづりにした表記を、そのまま確定して消すと、カタカナに戻る。
+        let shown = convert_and_commit(&mut learning, &mut model, "", "こみっと", "コミット", None);
+        assert_eq!(shown, "commit");
+        for _ in 0..6 {
+            learning.erased();
+        }
+        learning.settle();
+        let again = convert_and_commit(&mut learning, &mut model, "", "こみっと", "コミット", None);
+        assert_eq!(again, "コミット");
+    }
+
+    #[test]
+    fn learned_content_over_the_limit_drops_the_oldest() {
+        let dir = TempDir::new();
+        let mut learning = Learning::open(&dir.0, NOW);
+        for (index, from) in ["一", "二", "三", "四", "五"].into_iter().enumerate() {
+            learning.set_now(NOW + index as u64);
+            learning.remember(Event::Pair {
+                from: from.to_owned(),
+                to: "数".to_owned(),
+                chosen: true,
+            });
+        }
+        let kept = Learning::open_limited(&dir.0, NOW + 10, 3);
+        let mut froms: Vec<&str> = kept.pairs.keys().map(String::as_str).collect();
+        froms.sort_unstable();
+        assert_eq!(froms, ["三", "五", "四"]);
+        // file も、新しい 3 行だけになる。
+        let text = std::fs::read_to_string(dir.0.join("learned.tsv")).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.starts_with(&format!("{}\tP\t三", NOW + 2)));
+        // 上限までのときは、消さない。
+        let same = Learning::open_limited(&dir.0, NOW + 10, 3);
+        assert_eq!(same.pairs.len(), 3);
+    }
+
+    #[test]
+    fn only_the_erased_segments_are_forgotten() {
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, _| 0.0);
+        let commit = |learning: &mut Learning, model: &mut dyn Model, first: &str, second: &str| {
+            let segments = [segment("あ", "亜"), segment("い", "意")];
+            let shown = learning.apply(model, "", "あい", &segments);
+            let confirmed: Vec<Confirmed> = shown
+                .iter()
+                .zip(&segments)
+                .zip([first, second])
+                .map(|((one, segment), confirmed)| Confirmed {
+                    reading: &segment.reading,
+                    model: &segment.surface,
+                    shown: &one.surface,
+                    confirmed: if confirmed.is_empty() {
+                        &one.surface
+                    } else {
+                        confirmed
+                    },
+                    considered: &one.considered,
+                    learnable: true,
+                })
+                .collect();
+            learning.commit(Some(model), "", &confirmed);
+            surfaces(&shown).join("|")
+        };
+        assert_eq!(commit(&mut learning, &mut model, "阿", "井戸"), "亜|意");
+        assert_eq!(commit(&mut learning, &mut model, "", ""), "阿|井戸");
+        // 末尾の文節の 2 文字だけを消す。
+        learning.erased();
+        learning.erased();
+        learning.settle();
+        assert_eq!(commit(&mut learning, &mut model, "", ""), "阿|意");
+    }
+
+    #[test]
+    fn word_replaced_in_one_reading_is_replaced_in_other_readings_when_the_gap_is_small() {
+        fn score(_: &str, reading: &str, surface: &str) -> f64 {
+            match (reading, surface.contains("良い")) {
+                (_, false) => 0.0,
+                ("いいね", true) => -3.8,
+                (_, true) => -1.6,
+            }
+        }
+        let mut learning = Learning::new();
+        let mut model = scoring(score);
+        convert_and_commit(&mut learning, &mut model, "", "いい", "いい", Some("良い"));
+        let convert = |learning: &Learning, model: &mut dyn Model, reading: &str, surface: &str| {
+            learning.apply(model, "", reading, &[segment(reading, surface)])[0]
+                .surface
+                .clone()
+        };
+        assert_eq!(
+            convert(&learning, &mut model, "いいかんじ", "いい感じ"),
+            "良い感じ"
+        );
+        // 差が上限より大きい場面では、替えない。
+        assert_eq!(convert(&learning, &mut model, "いいね", "いいね"), "いいね");
+        // 替えた表記を、ユーザーが戻すと、ほかの読みでも替えなくなる。
+        let shown = convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "いいかんじ",
+            "いい感じ",
+            Some("いい感じ"),
+        );
+        assert_eq!(shown, "良い感じ");
+        assert_eq!(
+            convert(&learning, &mut model, "それでいい", "それでいい"),
+            "それでいい"
+        );
+    }
+
+    #[test]
+    fn surface_changed_back_is_not_shown_again_by_the_part_that_differs() {
+        // 確率の差が小さい語は、同じ読みの文節の表記としても、表記の中の違う部分としても覚える。
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, surface| {
+            if surface.contains("良い") {
+                -1.6
+            } else {
+                0.0
+            }
+        });
+        convert_and_commit(&mut learning, &mut model, "", "いい", "いい", Some("良い"));
+        let shown = convert_and_commit(&mut learning, &mut model, "", "いい", "いい", Some("いい"));
+        assert_eq!(shown, "良い");
+        let again = convert_and_commit(&mut learning, &mut model, "", "いい", "いい", None);
+        assert_eq!(again, "いい");
+        let other = learning.apply(
+            &mut model,
+            "",
+            "いいかんじ",
+            &[segment("いいかんじ", "いい感じ")],
+        );
+        assert_eq!(surfaces(&other), ["いい感じ"]);
+    }
+
+    #[test]
+    fn same_reading_is_checked_before_the_other_readings() {
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, _| 0.0);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのうの",
+            "昨日の",
+            Some("機能の"),
+        );
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("帰納"),
+        );
+        // 「きのうの」には、同じ読みで選んだ「機能の」と、違う部分の「帰納」の両方が当たる。
+        let shown = learning.apply(&mut model, "", "きのうの", &[segment("きのうの", "昨日の")]);
+        assert_eq!(surfaces(&shown), ["機能の"]);
+        let listed: Vec<(&str, bool)> = shown[0]
+            .considered
+            .iter()
+            .map(|c| (c.surface.as_str(), c.fired))
+            .collect();
+        assert_eq!(listed, [("機能の", true), ("帰納の", false)]);
+    }
+
+    #[test]
+    fn remembered_surfaces_scored_in_one_conversion_are_limited() {
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, _| 0.0);
+        let readings = ["あ", "い", "う", "え", "お", "か"];
+        for reading in readings {
+            let chosen = format!("{reading}{reading}");
+            convert_and_commit(
+                &mut learning,
+                &mut model,
+                "",
+                reading,
+                reading,
+                Some(&chosen),
+            );
+        }
+        model.score_calls.clear();
+        let segments: Vec<Segment> = readings.iter().map(|r| segment(r, r)).collect();
+        learning.apply(&mut model, "", "あいうえおか", &segments);
+        assert_eq!(model.score_calls.len(), 1);
+        assert_eq!(model.score_calls[0].2.len(), MAX_SCORED + 1);
+    }
+
+    #[test]
+    fn model_that_cannot_score_changes_nothing() {
+        let mut learning = Learning::new();
+        let mut model = scoring(kinou);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        let mut failing = scoring(kinou).failing_to_score();
+        let shown = learning.apply(&mut failing, "", "きのう", &[segment("きのう", "昨日")]);
+        assert_eq!(surfaces(&shown), ["昨日"]);
+        assert!(shown[0].considered.is_empty());
+        // 確率を計算できないときは、新しく選んだ表記を、同じ読みの文節の表記として覚えない。
+        let mut fresh = Learning::new();
+        convert_and_commit(&mut fresh, &mut failing, "", "きかん", "期間", Some("機関"));
+        assert!(fresh.readings.is_empty());
+        assert_eq!(fresh.pairs.len(), 1);
+    }
+
+    #[test]
+    fn english_spelling_chosen_once_is_shown_for_the_katakana_word() {
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, surface| {
+            if surface.contains("commit") {
+                -12.5
+            } else {
+                0.0
+            }
+        });
+        let first = convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "こみっと",
+            "コミット",
+            Some("commit"),
+        );
+        assert_eq!(first, "コミット");
+        model.score_calls.clear();
+        let shown = learning.apply(
+            &mut model,
+            "",
+            "こみっと",
+            &[segment("こみっと", "コミット")],
+        );
+        assert_eq!(surfaces(&shown), ["commit"]);
+        // 英語のつづりは、確率を計算しない。
+        assert!(model.score_calls.is_empty());
+        // 隣のかなと漢字の間に、空白を入れる。
+        let segments = [
+            segment("あたらしい", "新しい"),
+            segment("こみっとを", "コミットを"),
+        ];
+        let shown = learning.apply(&mut model, "", "あたらしいこみっとを", &segments);
+        assert_eq!(surfaces(&shown), ["新しい", " commit を"]);
+        // カタカナに戻して確定すると、カタカナで表示する。
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "こみっと",
+            "コミット",
+            Some("コミット"),
+        );
+        let shown = learning.apply(
+            &mut model,
+            "",
+            "こみっと",
+            &[segment("こみっと", "コミット")],
+        );
+        assert_eq!(surfaces(&shown), ["コミット"]);
+        assert!(learning.readings.is_empty() && learning.pairs.is_empty());
+    }
+
+    #[test]
+    fn english_spelling_without_spaces_is_remembered_without_spaces() {
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, _| 0.0);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "こみっとを",
+            "コミットを",
+            Some("commitを"),
+        );
+        let shown = learning.apply(
+            &mut model,
+            "",
+            "こみっとを",
+            &[segment("こみっとを", "コミットを")],
+        );
+        assert_eq!(surfaces(&shown), ["commitを"]);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "こみっとを",
+            "コミットを",
+            Some("Commit を"),
+        );
+        let shown = learning.apply(
+            &mut model,
+            "",
+            "こみっとが",
+            &[segment("こみっとが", "コミットが")],
+        );
+        assert_eq!(surfaces(&shown), ["Commit が"]);
+    }
+
+    #[test]
+    fn candidates_that_are_not_learnable_are_not_learned() {
+        let mut learning = Learning::new();
+        let mut model = scoring(|_, _, _| 0.0);
+        learning.commit(
+            Some(&mut model),
+            "",
+            &[Confirmed {
+                reading: "きのう",
+                model: "昨日",
+                shown: "昨日",
+                confirmed: "2026/12/29",
+                considered: &[],
+                learnable: false,
+            }],
+        );
+        assert!(learning.readings.is_empty() && learning.pairs.is_empty());
+        let shown = learning.apply(&mut model, "", "きのう", &[segment("きのう", "昨日")]);
+        assert_eq!(surfaces(&shown), ["昨日"]);
+    }
+
+    #[test]
+    fn commits_are_recorded_and_the_learned_content_is_loaded_again() {
+        let dir = TempDir::new();
+        let mut model = scoring(kinou);
+        {
+            let mut learning = Learning::open(&dir.0, NOW);
+            convert_and_commit(
+                &mut learning,
+                &mut model,
+                "追加する",
+                "きのう",
+                "昨日",
+                Some("機能"),
+            );
+            learning.set_now(NOW + 60);
+            learning.commit_plain("追加する機能", "です", "です");
+        }
+        let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+        assert_eq!(
+            record,
+            format!(
+                "C\t{NOW}\t\tきのう\t昨日\t昨日\t機能\nC\t{}\t機能\tです\t\t\tです\n",
+                NOW + 60
+            )
+        );
+        // 別の process が、同じ dir から読む。
+        let learning = Learning::open(&dir.0, NOW + 120);
+        let shown = learning.apply(
+            &mut model,
+            "追加する",
+            "きのう",
+            &[segment("きのう", "昨日")],
+        );
+        assert_eq!(surfaces(&shown), ["機能"]);
+    }
+
+    #[test]
+    fn context_typed_before_this_process_started_is_not_recorded() {
+        // 直前の文のうち、保存しなかった確定より前の文字と、その確定の文字は、記録に書かない。
+        let dir = TempDir::new();
+        let mut learning = Learning::open(&dir.0, NOW);
+        learning.commit_plain("", "09012345678", "09012345678");
+        learning.commit_plain("09012345678", "です", "です");
+        learning.commit_plain("09012345678です", "よろしく", "よろしく");
+        learning.erased();
+        learning.commit_plain("09012345678ですよろし", "ね", "ね");
+        let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+        assert_eq!(
+            record,
+            format!(
+                "C\t{NOW}\t\tです\t\t\tです\nC\t{NOW}\tです\tよろしく\t\t\tよろしく\nC\t{NOW}\tですよろし\tね\t\t\tね\n"
+            )
+        );
+        assert!(!record.contains("090"));
+    }
+
+    #[test]
+    fn learned_content_older_than_a_year_is_forgotten() {
+        let dir = TempDir::new();
+        let mut model = scoring(kinou);
+        let mut learning = Learning::open(&dir.0, NOW);
+        convert_and_commit(
+            &mut learning,
+            &mut model,
+            "",
+            "きのう",
+            "昨日",
+            Some("機能"),
+        );
+        let later = Learning::open(&dir.0, NOW + KEEP_SECONDS);
+        assert_eq!(later.readings.len(), 1);
+        let expired = Learning::open(&dir.0, NOW + KEEP_SECONDS + 1);
+        assert!(expired.readings.is_empty() && expired.pairs.is_empty());
+        // 確定の記録は、1 日ごとの file なので、次の日に消える。
+        assert!(dir.0.join("2027-01-15.tsv").exists());
+        Learning::open(&dir.0, NOW + KEEP_SECONDS + 24 * 60 * 60);
+        assert!(!dir.0.join("2027-01-15.tsv").exists());
+    }
+
+    #[test]
+    fn learned_file_with_many_stale_lines_is_rewritten() {
+        let dir = TempDir::new();
+        let mut learning = Learning::open(&dir.0, NOW);
+        // 同じ組を何回も替えると、行は増えるが、覚えている出来事は 1 つである。
+        for round in 0..REWRITE_SLACK + 10 {
+            learning.remember(Event::Pair {
+                from: "いい".to_owned(),
+                to: "良い".to_owned(),
+                chosen: round % 2 == 0,
+            });
+        }
+        let lines = |dir: &TempDir| {
+            std::fs::read_to_string(dir.0.join("learned.tsv"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(lines(&dir), REWRITE_SLACK + 10);
+        let reopened = Learning::open(&dir.0, NOW);
+        assert_eq!(lines(&dir), 1);
+        assert_eq!(
+            reopened.pairs["いい"],
+            [PairChoice {
+                to: "良い".to_owned(),
+                chosen: false,
+                time: NOW
+            }]
+        );
+    }
+
+    #[test]
+    fn reading_without_kana_is_not_recorded_or_learned() {
+        let dir = TempDir::new();
+        let mut learning = Learning::open(&dir.0, NOW);
+        let mut model = scoring(|_, _, _| 0.0);
+        convert_and_commit(&mut learning, &mut model, "", "100", "100", Some("１００"));
+        learning.commit_plain("", "Slack", "Slack");
+        assert!(learning.readings.is_empty() && learning.pairs.is_empty());
+        assert!(!dir.0.join("2027-01-15.tsv").exists());
+        assert!(!dir.0.join("learned.tsv").exists());
+    }
+
+    fn any_surface() -> impl Strategy<Value = String> {
+        "[ぁ-ゖァ-ヺ一-龥a-z]{0,6}"
+    }
+
+    proptest! {
+        #[test]
+        fn unit_parts_rebuild_both_surfaces(model in any_surface(), confirmed in any_surface()) {
+            if let Some((from, to)) = unit(&model, &confirmed) {
+                prop_assert!(!to.is_empty() && from != to);
+                prop_assert!(from.chars().count() <= MAX_PAIR_CHARS);
+                // 違う部分の左と右は、2 つの表記で同じである。
+                let at = model.find(&from).unwrap();
+                let sides: Vec<(usize, &str)> = model.match_indices(&from).collect();
+                prop_assert!(sides.iter().any(|&(start, _)| {
+                    let rebuilt = format!("{}{to}{}", &model[..start], &model[start + from.len()..]);
+                    rebuilt == confirmed
+                }), "{} {}", at, from);
+                let weak = from.chars().count() < 2 && from.chars().all(is_hiragana);
+                prop_assert!(!weak);
+            }
+        }
+
+        #[test]
+        fn interval_never_allows_a_gap_at_or_above_the_latest_refusal(
+            gaps in proptest::collection::vec((0.0f64..10.0, any::<bool>()), 1..12),
+        ) {
+            let events: Vec<ReadingEvent> = gaps
+                .iter()
+                .map(|&(gap, chosen)| ReadingEvent { time: 0, surface: String::new(), gap, chosen })
+                .collect();
+            let (low, high) = interval(events.iter().rev());
+            prop_assert!(low < high);
+            let (gap, chosen) = *gaps.last().unwrap();
+            if chosen {
+                // 最後に選んだ場面では、替える。
+                prop_assert!(gap <= low && gap < high);
+            } else {
+                // 最後に選ばなかった場面と、差がもっと大きい場面では、替えない。
+                prop_assert!(high <= gap);
+            }
+        }
+
+        #[test]
+        fn apply_and_commit_never_panic_and_keep_the_segments(
+            steps in proptest::collection::vec(
+                (0usize..3, any_surface(), proptest::option::of(any_surface()), 0usize..4, any::<bool>()),
+                1..20,
+            ),
+        ) {
+            let readings = ["きのう", "いい", "こみっと"];
+            let mut learning = Learning::new();
+            let mut model = scoring(|_, _, surface| -(surface.chars().count() as f64));
+            for (which, surface, confirmed, erased, learnable) in steps {
+                let reading = readings[which];
+                let segments = [segment(reading, &surface)];
+                let shown = learning.apply(&mut model, "", reading, &segments);
+                prop_assert_eq!(shown.len(), 1);
+                let fired = shown[0].considered.iter().filter(|c| c.fired).count();
+                prop_assert!(fired <= 1);
+                if fired == 0 {
+                    prop_assert_eq!(&shown[0].surface, &surface);
+                }
+                learning.commit(
+                    Some(&mut model),
+                    "",
+                    &[Confirmed {
+                        reading,
+                        model: &surface,
+                        shown: &shown[0].surface,
+                        confirmed: confirmed.as_deref().unwrap_or(&shown[0].surface),
+                        considered: &shown[0].considered,
+                        learnable,
+                    }],
+                );
+                for _ in 0..erased {
+                    learning.erased();
+                }
+                prop_assert!(learning.readings.values().all(|list| list.len() <= MAX_EVENTS));
+            }
+        }
+    }
+}

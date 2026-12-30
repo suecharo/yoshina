@@ -92,6 +92,25 @@ cargo test -p yoshina-core english
 
 `yoshina.tsv` は、手で書く。2 つの辞書に無い語と、同じ読みのつづりの順番を足す。1 行に、カタカナの語と英語のつづりを tab で区切って書き、同じ語の行は、先に使うつづりを先に書く。
 
+## 学習の data を消す
+
+yoshina が覚えた内容をすべて消すときは、動いている yoshina を止めてから、`<学習の data を置く dir>` を消す。yoshina は、覚えた内容を memory にも持っているので、止めずに file だけを消すと、次の確定で、file を作り直す。`<学習の data を置く dir>` が既定の場所のときは、次のとおりである。
+
+```bash
+killall yoshina
+rm -r ~/.local/share/yoshina/learning
+```
+
+macOS は、次に yoshina が使われたときに、yoshina を起動する。
+
+## 学習の時間を測る
+
+学習を入れたときの、変換、確定、起動の時間を測る。覚えた内容は、乱数で作る。引数は、覚えた内容の file に入れる行の数である。
+
+```bash
+cargo run --release -p yoshina-zenz --example learning 100000
+```
+
 ## 変換を試す
 
 ```bash
@@ -107,7 +126,7 @@ target/release/yoshina convert --segments あたらしいきかくのしりょ�
 
 `--segments` を付けると、文節ごとに、表記と読みを表示する。model を使わずに、読みと表記の組を文節に分けるときは、`yoshina segments` に標準入力で渡す。1 行が 1 件で、読みと表記を tab で区切る。
 
-`yoshina convert` は、Mac に入れた yoshina が space で変換するときと、同じ方法で変換する。読みは、変換の本体が半角にした後の文字で渡す（数字、数字の一部になる記号、ひらがなにならなかった英字は半角）。
+`yoshina convert` は、Mac に入れた yoshina が space で変換するときと、同じ方法で変換する。ただし、学習で覚えた内容は使わない。学習の data も読み書きしない。読みは、変換の本体が半角にした後の文字で渡す（数字、数字の一部になる記号、ひらがなにならなかった英字は半角）。
 
 ## 変換の精度を測る
 

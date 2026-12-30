@@ -6,27 +6,28 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 
 | 部分 | 言語 | 役割 |
 |---|---|---|
-| 変換の本体 | Rust | key の動き、ローマ字からかなへの変換、入力中と変換中の状態、model の呼び出し、候補、文節、評価 |
+| 変換の本体 | Rust | key の動き、ローマ字からかなへの変換、入力中と変換中の状態、model の呼び出し、候補、文節、学習、評価 |
 | macOS の IME の app | Swift | InputMethodKit で key を受け取る。変換の本体の関数を呼ぶ。下線付きの文字と候補の一覧を表示する。確定した表記を入力先に渡す |
 
 - macOS の IME の app は、入力の状態を持たず、key の動きも決めない。macOS から受け取った key の値（key code、文字、修飾 key）を、そのまま変換の本体に渡す。変換の本体は、表示する文字、選ばれている文節の範囲、候補の一覧（表記と説明）、選ばれている候補の位置、確定する文字、key を入力先の app に渡すかどうかを返す。変換の本体を OS に依らない形に保つためと、key の動きを変換の本体の test で確かめるためである
 - macOS は、入力先ごとに、macOS の IME の app の入力先の object を作り、入力ソースが切り替わるたびに作り直す。macOS の IME の app は、入力先の object ごとに、変換の本体の入力の状態を 1 つ作る
-- model と直前の文は、process に 1 つ作り、key と一緒に変換の本体に渡す。直前の文を入力の状態の中に持つと、入力ソースを切り替えたときに消えるためである
+- model、直前の文、学習で覚えた内容は、process に 1 つ作り、key と一緒に変換の本体に渡す。入力の状態の中に持つと、入力ソースを切り替えたときに消えるためである
 - macOS の IME の app は、前面の app が変わると、次の key を渡す前に、直前の文を空にする。入力ソースが切り替わっている間は、key が yoshina に届かないので、前面の app が変わったことを覚えておく
 - 変換の本体は、key を処理する関数の中で、変換を終えてから結果を返す。別の thread を使わない
 - 変換の本体は、macOS の API を呼ばない。日付の候補に使う今日の日付は、macOS の IME の app が、key と一緒に変換の本体に渡す
-- yoshina は、打った key、読み、表記を log に書かない。読みと表記には、人名のような、ほかの人に見せない語が入るためである。調査用の記録（[development.md](development.md) の「macOS が入力先を扱う順番を記録する」）にも書かない
+- yoshina が読みと表記を書く file は、「学習の data」の file だけである。打った key、読み、表記を、log と、調査用の記録（[development.md](development.md) の「macOS が入力先を扱う順番を記録する」）に書かない。読みと表記には、人名のような、ほかの人に見せない語が入るためである
 
 ## 変換の本体の crate
 
 | crate | 役割 |
 |---|---|
-| `yoshina-core` | key の動き、ローマ字の表、数字の隣の記号、かなで打った数の表記、打ち間違いの読みの訂正、入力中と変換中の状態、直前の文、かなの変換、読みを model に渡す方法、表記を文節に分ける方法、候補の一覧と日付の候補、カタカナの語と英語のつづりの表、model を動かす部分が満たす形（`Model`） |
+| `yoshina-core` | key の動き、ローマ字の表、数字の隣の記号、かなで打った数の表記、打ち間違いの読みの訂正、入力中と変換中の状態、直前の文、かなの変換、読みを model に渡す方法、表記を文節に分ける方法、候補の一覧と日付の候補、カタカナの語と英語のつづりの表、学習、学習の data の読み書き、model を動かす部分が満たす形（`Model`） |
 | `yoshina-zenz` | zenz-v3.5-xsmall を動かす部分。GGUF の読み込み、tokenizer、model の計算、prompt |
 | `yoshina-cli` | terminal から変換を試す道具と、変換の精度を測る道具 |
 | `yoshina-ffi` | macOS の IME の app が呼ぶ C の関数と、関数の宣言（`include/yoshina.h`）。macOS の key の値を、`yoshina-core` の key に直す。model を読み込んで、`yoshina-core` に渡す |
 
 - `yoshina-core` は、`yoshina-zenz` に依存しない。model を差し替えるときに、model を動かす部分の crate だけを足すためである。`yoshina-zenz` に依存するのは、`yoshina-cli` と `yoshina-ffi` である
+- `yoshina-core` は、時計を読まない。学習の data に書く日時は、`yoshina-ffi` が、key と一緒に渡す。test で、日時を決められるようにするためである
 - `yoshina-core` は、macOS の key の値を扱わない。ほかの OS に持っていくときに、`yoshina-ffi` に当たる crate だけを足すためである
 
 ## macOS の IME の app
@@ -42,6 +43,22 @@ yoshina は、変換の本体と、macOS の IME の app の 2 つでできて�
 - model の計算は CPU で行う。zenz-v3.5-xsmall は model が小さく、Metal で計算すると CPU より遅い
 - model の file は、repo に入れない。`<model を置く dir>` に置く。`<model を置く dir>` の既定は `~/.local/share/yoshina/models` で、環境変数 `YOSHINA_MODEL_DIR` で変えられる
 - yoshina は、起動のときに model を 1 回読み込み、すべての入力先で同じ model を使う。model の file を読み込めないときは、yoshina は、読みをそのまま表記にする
+
+## 学習の data
+
+yoshina は、学習（[conversion.md](conversion.md) の「学習」）に使うために、ユーザーが確定した読みと表記を、Mac の中の file に保存する。code は `crates/yoshina-core/src/store.rs` にある。
+
+- file は、`<学習の data を置く dir>` に置く。`<学習の data を置く dir>` の既定は `~/.local/share/yoshina/learning` で、環境変数 `YOSHINA_LEARNING_DIR` で変えられる
+- file は 2 種類ある。確定の記録の file は、1 日に 1 つで、変換の本体が、確定のたびに、末尾に 1 行を足す。覚えた内容の file は 1 つで、変換の本体が、学習で新しく覚えるたびに、末尾に 1 行を足す
+- 確定の記録の 1 行は、日時、直前の文、文節ごとの読みと、model が作った表記と、変換で表示した表記と、確定した表記である。ユーザーが確定の直後に消した文字の数も、1 行にして足す。学習の方法を変えたときに、保存した行から、覚えた内容を作り直すためである
+- yoshina は、起動のときに、覚えた内容の file だけを読む。確定の記録は読まない。確定の記録は、1 年で数十万行になり、すべて読むと、起動の時間が、記録の量に比例して伸びるためである
+- 変換の本体は、覚えた内容を memory に持ち、変換のときは file を読まない。確定のときは、行を足すだけで、disk に書き終わるのを待たない。key を処理する時間が、記録の量で変わらないようにするためである
+- yoshina は、起動のときに、1 年より前の日の、確定の記録の file を消し、1 年より前に覚えた内容を読まない。覚えた内容の file に、使わない行が増えたら、起動のときに書き直す
+- 覚えた内容は、10 万行までである。超えた分は、yoshina が、起動のときに、古い順に消す。覚えた内容は、起動のときにすべて memory に読むので、memory の使用量と起動の時間が、行の数に比例する。10 万行で、memory が約 12 MB、読む時間が約 35 ms である
+- file は、暗号化しない text で、本人だけが読み書きできる権限にする。yoshina は、file を Mac の外に送らない
+- 読みにかなが 1 文字も無い確定（数字、記号、英字だけ）は、保存しない。password や番号を、file に残さないためである。保存しなかった確定の文字は、後の確定の、直前の文としても保存しない
+- `<学習の data を置く dir>` を消すと、yoshina は、覚えた内容をすべて忘れる。消す手順は [development.md](development.md) の「学習の data を消す」にある
+- file には、人名のような、ほかの人に見せない語が入る。file と、file から作った data を、git に入れない
 
 ## build と test
 

@@ -46,6 +46,16 @@ pub trait Model {
         reading: &str,
         count: usize,
     ) -> Result<Vec<String>, ModelError>;
+
+    /// 読みを、`surfaces` のそれぞれの表記に変換する確率の、対数を返す。`surfaces` と同じ順に並べる。
+    ///
+    /// 同じ直前の文と読みで、2 つの表記のどちらが自然かを比べるために使う。
+    fn log_probs(
+        &mut self,
+        context: &str,
+        reading: &str,
+        surfaces: &[&str],
+    ) -> Result<Vec<f64>, ModelError>;
 }
 
 /// 読みをそのまま表記として返す model。model の file を読み込めないときに使う。
@@ -65,6 +75,16 @@ impl Model for NoModel {
     ) -> Result<Vec<String>, ModelError> {
         Ok(vec![reading.to_owned(); count.min(1)])
     }
+
+    /// どの表記にも、同じ確率を付ける。
+    fn log_probs(
+        &mut self,
+        _context: &str,
+        _reading: &str,
+        surfaces: &[&str],
+    ) -> Result<Vec<f64>, ModelError> {
+        Ok(vec![0.0; surfaces.len()])
+    }
 }
 
 #[cfg(test)]
@@ -82,6 +102,10 @@ pub(crate) mod testing {
         pub(crate) calls: Vec<(String, String)>,
         /// `candidates` が受け取った、直前の文、読み、候補の数の組。
         pub(crate) list_calls: Vec<(String, String, usize)>,
+        /// `log_probs` が、直前の文、読み、表記から、対数確率を決める関数。`None` のときは、長さの error を返す。
+        score: Option<fn(&str, &str, &str) -> f64>,
+        /// `log_probs` が受け取った、直前の文、読み、表記の組。
+        pub(crate) score_calls: Vec<(String, String, Vec<String>)>,
     }
 
     impl<F: FnMut(&str, &str) -> Result<String, ModelError>> Fake<F> {
@@ -92,7 +116,21 @@ pub(crate) mod testing {
                 listed_for: Vec::new(),
                 calls: Vec::new(),
                 list_calls: Vec::new(),
+                score: Some(|_, _, _| 0.0),
+                score_calls: Vec::new(),
             }
+        }
+
+        /// `log_probs` が返す対数確率を決める。関数は、直前の文、読み、表記を受け取る。
+        pub(crate) fn scoring(mut self, score: fn(&str, &str, &str) -> f64) -> Self {
+            self.score = Some(score);
+            self
+        }
+
+        /// `log_probs` が、長さの error を返すようにする。
+        pub(crate) fn failing_to_score(mut self) -> Self {
+            self.score = None;
+            self
         }
 
         /// `candidates` が返す候補を決める。
@@ -137,6 +175,22 @@ pub(crate) mod testing {
                 (None, None) => Err(ModelError::TooLong),
             }
         }
+
+        fn log_probs(
+            &mut self,
+            context: &str,
+            reading: &str,
+            surfaces: &[&str],
+        ) -> Result<Vec<f64>, ModelError> {
+            let listed = surfaces.iter().map(|&surface| surface.to_owned()).collect();
+            self.score_calls
+                .push((context.to_owned(), reading.to_owned(), listed));
+            let score = self.score.ok_or(ModelError::TooLong)?;
+            Ok(surfaces
+                .iter()
+                .map(|surface| score(context, reading, surface))
+                .collect())
+        }
     }
 
     /// 読みの中の語を、`words` の表記に置き換える。`words` に無い文字は変えない。
@@ -164,6 +218,15 @@ mod tests {
             Ok(vec!["きのう".to_owned()])
         );
         assert_eq!(NoModel.candidates("", "きのう", 0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn no_model_gives_every_surface_the_same_log_prob() {
+        assert_eq!(
+            NoModel.log_probs("直前の文", "きのう", &["昨日", "機能"]),
+            Ok(vec![0.0, 0.0])
+        );
+        assert_eq!(NoModel.log_probs("", "きのう", &[]), Ok(Vec::new()));
     }
 
     #[test]

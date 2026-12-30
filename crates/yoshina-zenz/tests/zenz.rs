@@ -342,3 +342,88 @@ proptest! {
         let _ = zenz.convert(&context, &reading);
     }
 }
+
+#[test]
+fn log_probs_of_the_greedy_surface_equals_the_generated_log_prob() {
+    let mut zenz = load();
+    let cases = [
+        ("", "きのう"),
+        ("新しい画面に追加する", "きのう"),
+        ("", "あたらしいきかく"),
+        ("", "100えんをはらう"),
+    ];
+    for (context, reading) in cases {
+        let generated = zenz.generate(&build_prompt(context, reading), 64).unwrap();
+        let scored = zenz
+            .log_probs(context, reading, &[&generated.text])
+            .unwrap();
+        assert!(
+            (scored[0] - generated.log_prob).abs() < 1e-6,
+            "{reading}: {} と {}",
+            scored[0],
+            generated.log_prob
+        );
+    }
+}
+
+#[test]
+fn log_probs_known_surfaces_have_the_measured_gaps() {
+    // 期待する差は、model の作者の llama.cpp で計算した、左の表記と右の表記の対数確率の差である。
+    // Q8_0 の file では、行列の積の丸め方が llama.cpp と違うので、差は少しずれる。
+    let cases = [
+        ("", "きのう", "昨日", "機能", 3.3),
+        ("", "きのうのよる", "昨日の夜", "機能の夜", 7.2),
+        ("", "いいかんじ", "いい感じ", "良い感じ", 1.6),
+        ("確認", "したい", "したい", "死体", 13.2),
+        ("私はA", "したい", "したい", "死体", 2.6),
+        ("", "こみっと", "コミット", "commit", 12.5),
+    ];
+    let mut zenz = load();
+    for (context, reading, left, right, expected) in cases {
+        let scored = zenz.log_probs(context, reading, &[left, right]).unwrap();
+        let gap = scored[0] - scored[1];
+        assert!(
+            (gap - expected).abs() < 0.5,
+            "{context} {reading}: {gap} と {expected}"
+        );
+    }
+}
+
+#[test]
+fn log_probs_returns_one_value_per_surface_in_order() {
+    let mut zenz = load();
+    assert_eq!(zenz.log_probs("", "きのう", &[]), Ok(Vec::new()));
+    let scored = zenz
+        .log_probs("", "きのう", &["機能", "昨日", "機能", ""])
+        .unwrap();
+    assert_eq!(scored.len(), 4);
+    assert_eq!(scored[0], scored[2]);
+    assert!(scored[1] > scored[0]);
+    // 空の表記の確率は、終わりの token の確率である。
+    assert!(scored[3] < scored[1]);
+    assert!(
+        scored
+            .iter()
+            .all(|value| value.is_finite() && *value <= 0.0)
+    );
+}
+
+#[test]
+fn log_probs_calls_do_not_affect_each_other() {
+    let mut zenz = load();
+    let first = zenz.log_probs("", "きのう", &["昨日", "機能"]).unwrap();
+    zenz.log_probs("追加する", "きかん", &["期間"]).unwrap();
+    assert_eq!(zenz.convert("", "きのう"), Ok("昨日".to_owned()));
+    assert_eq!(zenz.log_probs("", "きのう", &["昨日", "機能"]), Ok(first));
+}
+
+#[test]
+fn log_probs_over_the_limit_returns_too_long() {
+    let mut zenz = load();
+    let reading = "あ".repeat(100);
+    let surface = "亜".repeat(200);
+    assert_eq!(
+        zenz.log_probs("", &reading, &["あ", &surface]),
+        Err(ModelError::TooLong)
+    );
+}

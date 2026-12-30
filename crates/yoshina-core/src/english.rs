@@ -178,16 +178,7 @@ pub fn add_english(list: &mut Vec<Candidate>, left: &str, right: &str) {
     let Some(base) = found.first() else {
         return;
     };
-    let (prefix, suffix) = (&first[..run.start], &first[run.end..]);
-    // つづりの隣の文字。同じ文節の中に文字が無いときは、隣の文節の文字である。
-    let before = prefix.chars().next_back().or(left.chars().next_back());
-    let after = suffix.chars().next().or(right.chars().next());
-    let frame = Frame {
-        prefix,
-        suffix,
-        space_before: before.is_some_and(is_japanese),
-        space_after: after.is_some_and(is_japanese),
-    };
+    let frame = Frame::around(&first, run, left, right);
 
     let mut out: Vec<Candidate> = Vec::with_capacity(list.len() + 6);
     out.push(list[0].clone());
@@ -211,6 +202,47 @@ pub fn add_english(list: &mut Vec<Candidate>, left: &str, right: &str) {
     *list = out;
 }
 
+/// 表記の中の、カタカナの語を返す。カタカナの並びが 1 つのときだけ返す。
+pub fn katakana_word(surface: &str) -> Option<&str> {
+    katakana_run(surface).map(|run| &surface[run])
+}
+
+/// 表記の中のカタカナの語を、英語のつづりにした表記を返す。
+///
+/// `left` と `right` は、同じ変換の中で、左と右にある表記である。
+/// `spaced` のときは、つづりと、隣のかなと漢字の間に、半角の空白を入れる。
+pub fn spelled(
+    surface: &str,
+    spelling: &str,
+    spaced: bool,
+    left: &str,
+    right: &str,
+) -> Option<String> {
+    let run = katakana_run(surface)?;
+    let frame = Frame::around(surface, run, left, right);
+    Some(if spaced {
+        frame.spaced(spelling)
+    } else {
+        frame.plain(spelling)
+    })
+}
+
+/// `confirmed` が、`surface` の中のカタカナの語を英語のつづりにした表記のときに、つづりと、空白を入れた表記かを返す。
+///
+/// つづりの隣に、かなも漢字も無いときは、空白を入れた表記と数える。空白を入れる所が無いためである。
+pub fn spelling_of(
+    surface: &str,
+    confirmed: &str,
+    left: &str,
+    right: &str,
+) -> Option<(String, bool)> {
+    let run = katakana_run(surface)?;
+    let frame = Frame::around(surface, run, left, right);
+    let spelling = frame.middle(confirmed)?;
+    let spaced = confirmed == frame.spaced(spelling);
+    Some((spelling.to_owned(), spaced))
+}
+
 /// 英語のつづりの左と右にある、表記の文字。
 struct Frame<'a> {
     /// 同じ文節の中で、つづりの左にある文字。
@@ -223,7 +255,22 @@ struct Frame<'a> {
     space_after: bool,
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
+    /// `surface` の中の、`run` の範囲にあるつづりの、左と右の文字を調べる。
+    ///
+    /// つづりの隣の文字は、同じ文節の中に文字が無いときは、隣の文節（`left` と `right`）の文字である。
+    fn around(surface: &'a str, run: Range<usize>, left: &str, right: &str) -> Self {
+        let (prefix, suffix) = (&surface[..run.start], &surface[run.end..]);
+        let before = prefix.chars().next_back().or(left.chars().next_back());
+        let after = suffix.chars().next().or(right.chars().next());
+        Frame {
+            prefix,
+            suffix,
+            space_before: before.is_some_and(is_japanese),
+            space_after: after.is_some_and(is_japanese),
+        }
+    }
+
     /// つづりと、隣のかなと漢字の間に、空白を入れた表記。
     fn spaced(&self, spelling: &str) -> String {
         let before = if self.space_before { " " } else { "" };

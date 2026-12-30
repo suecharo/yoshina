@@ -1,6 +1,6 @@
 //! 候補の一覧に並べる候補と、候補の説明。
 
-use crate::convert::candidates;
+use crate::convert::{candidates, convert};
 use crate::date::{Date, dated};
 use crate::model::Model;
 use crate::symbol::fullwidth;
@@ -63,7 +63,9 @@ fn script_description(surface: &str) -> &'static str {
 
 /// 候補の一覧を作る。
 ///
-/// 並びは `candidates` と同じである。`today` があり、`reading` が日付の語と同じときは、
+/// 並びは `candidates` と同じである。`context` があるときは、`context` を渡さずに変換した表記も並べる。
+/// model が作った候補に無いときは、2 番目に入れる。model は、直前の文にある語をくり返して、
+/// ほかの語を候補に出さないことがある。`today` があり、`reading` が日付の語と同じときは、
 /// `DATE_POSITION` の位置に、日付の候補を入れる。候補が `DATE_POSITION` 個より少ないときは、末尾に入れる。
 /// `first` に半角の英字、数字、記号があるときは、末尾に、`first` を全角にした候補を足す。
 pub fn candidate_list(
@@ -78,6 +80,12 @@ pub fn candidate_list(
         .into_iter()
         .map(Candidate::new)
         .collect();
+    if !context.is_empty() {
+        let plain = convert(model, "", reading);
+        if !plain.is_empty() && list.iter().all(|listed| listed.surface != plain) {
+            list.insert(1.min(list.len()), Candidate::new(plain));
+        }
+    }
     if let Some((date, description)) = today.and_then(|today| dated(reading, today)) {
         let dates: Vec<Candidate> = date
             .surfaces()
@@ -179,6 +187,39 @@ mod tests {
         let list = candidate_list(&mut model, "", "きのう", "昨日", 8, None);
         assert_eq!(surfaces(&list), ["昨日", "機能", "きのう", "キノウ"]);
         assert_eq!(descriptions(&list), ["", "", "ひらがな", "カタカナ"]);
+    }
+
+    #[test]
+    fn candidate_list_with_a_context_has_the_surface_converted_without_the_context() {
+        // 直前の文があると「機能」を作り、候補にも「機能」だけを返す model。
+        let model = || {
+            Fake::new(|context, _| {
+                let surface = if context.is_empty() {
+                    "昨日"
+                } else {
+                    "機能"
+                };
+                Ok(surface.to_owned())
+            })
+        };
+        let mut repeating = model().listing(&["機能"]);
+        let list = candidate_list(&mut repeating, "機能", "きのう", "機能", 8, None);
+        assert_eq!(surfaces(&list), ["機能", "昨日", "きのう", "キノウ"]);
+        assert_eq!(repeating.calls, [(String::new(), "きのう".to_owned())]);
+
+        // model が作った候補にあるときは、並びを変えない。
+        let mut listing_both = model().listing(&["機能", "帰納", "昨日"]);
+        let list = candidate_list(&mut listing_both, "機能", "きのう", "機能", 8, None);
+        assert_eq!(
+            surfaces(&list),
+            ["機能", "帰納", "昨日", "きのう", "キノウ"]
+        );
+
+        // 直前の文が無いときは、もう 1 回変換しない。
+        let mut plain = model().listing(&["昨日"]);
+        let list = candidate_list(&mut plain, "", "きのう", "昨日", 8, None);
+        assert_eq!(surfaces(&list), ["昨日", "きのう", "キノウ"]);
+        assert!(plain.calls.is_empty());
     }
 
     #[test]
