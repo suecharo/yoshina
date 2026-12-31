@@ -88,6 +88,11 @@ struct Conversion {
     focus: usize,
     /// 候補の一覧を表示しているか。
     listing: bool,
+    /// 変換に使った直前の文。
+    ///
+    /// 変換中に、cmd を使う key を入力先の app に渡すと、`Context` の文字は空になる。
+    /// 候補と、学習が比べる確率は、変換したときと同じ文で作る。
+    context: String,
     /// 変換に使った読みの 1 文字ごとの、打ったままの読みの部分。
     typed: Vec<String>,
 }
@@ -95,9 +100,11 @@ struct Conversion {
 impl Conversion {
     /// 読みと表記を文節に分けて、先頭の文節を選ぶ。
     ///
+    /// `context` は、変換に使った直前の文である。
     /// `typed` は、`reading` の 1 文字ごとの、打ったままの読みの部分である。
-    fn new(reading: &str, surface: &str, typed: Vec<String>) -> Self {
+    fn new(context: &str, reading: &str, surface: &str, typed: Vec<String>) -> Self {
         Conversion {
+            context: context.to_owned(),
             segments: converted_segments(reading, surface),
             focus: 0,
             listing: false,
@@ -526,7 +533,7 @@ impl Session {
                 let reading: String = pairs.iter().map(|&(c, _)| c).collect();
                 let typed = pairs.iter().map(|&(_, part)| part.to_owned()).collect();
                 let surface = convert(model, context.as_str(), &reading);
-                let mut conversion = Conversion::new(&reading, &surface, typed);
+                let mut conversion = Conversion::new(context.as_str(), &reading, &surface, typed);
                 conversion.learn(0, learning, model, context.as_str());
                 self.conversion = Some(conversion);
             }
@@ -603,23 +610,23 @@ impl Session {
     ) -> String {
         let mut commit = String::new();
         match input {
-            Input::Enter => commit = self.commit_conversion(Some(model), context, learning),
+            Input::Enter => commit = self.commit_conversion(model, context, learning),
             Input::Escape | Input::Backspace => self.conversion = None,
             Input::Char(c) => {
-                commit = self.commit_conversion(Some(model), context, learning);
+                commit = self.commit_conversion(model, context, learning);
                 // 次の読みを打ち始めたので、確定した文字を、消したかを見る対象から外す。
                 learning.settle();
                 self.composition.insert(c);
             }
-            Input::Space | Input::Down => self.select_candidate(model, context, true),
-            Input::ShiftSpace | Input::Up => self.select_candidate(model, context, false),
+            Input::Space | Input::Down => self.select_candidate(model, true),
+            Input::ShiftSpace | Input::Up => self.select_candidate(model, false),
             Input::Left | Input::Right => {
                 if let Some(conversion) = &mut self.conversion {
                     conversion.move_focus(input == Input::Right);
                 }
             }
             Input::ShiftLeft | Input::ShiftRight => {
-                self.resize_segment(model, context, learning, input == Input::ShiftRight);
+                self.resize_segment(model, learning, input == Input::ShiftRight);
             }
             Input::Tab | Input::ShiftTab | Input::Other => {}
         }
@@ -630,7 +637,7 @@ impl Session {
     ///
     /// 候補は、左にある表記を直前の文の後ろに足して作る。
     /// 末尾の候補の次は、先頭の候補である。先頭の候補の前は、末尾の候補である。
-    fn select_candidate(&mut self, model: &mut dyn Model, context: &Context, forward: bool) {
+    fn select_candidate(&mut self, model: &mut dyn Model, forward: bool) {
         let today = self.today;
         let Some(conversion) = &mut self.conversion else {
             return;
@@ -638,7 +645,7 @@ impl Session {
         let typed = conversion.typed_reading(conversion.focus);
         // 同じ変換の中で、左と右にある表記。英語の候補に空白を入れるかを決める。
         let before = conversion.surface_before(conversion.focus);
-        let left = format!("{}{before}", context.as_str());
+        let left = format!("{}{before}", conversion.context);
         let after: String = conversion.segments[conversion.focus + 1..]
             .iter()
             .map(ConvertedSegment::surface)
@@ -668,13 +675,7 @@ impl Session {
     ///
     /// 選ばれている文節と、右にある文節を変換し直す。左にある文節は変えない。
     /// 読みが 1 文字の文節は短くならず、末尾の文節は長くならない。
-    fn resize_segment(
-        &mut self,
-        model: &mut dyn Model,
-        context: &Context,
-        learning: &Learning,
-        longer: bool,
-    ) {
+    fn resize_segment(&mut self, model: &mut dyn Model, learning: &Learning, longer: bool) {
         let Some(conversion) = &mut self.conversion else {
             return;
         };
@@ -699,7 +700,7 @@ impl Session {
             .nth(length)
             .map_or(rest.len(), |(at, _)| at);
         let (head, tail) = rest.split_at(split);
-        let left = format!("{}{}", context.as_str(), conversion.surface_before(focus));
+        let left = format!("{}{}", conversion.context, conversion.surface_before(focus));
         let head_surface = convert(model, &left, head);
         let head_segment = Segment {
             reading: head.to_owned(),
@@ -733,16 +734,20 @@ impl Session {
 
     /// 変換中の表記を確定して、読みを空にする。確定した表記を返す。
     ///
-    /// `model` を渡すと、学習が、ユーザーが新しく選んだ表記の確率を計算する。
+    /// 学習が、ユーザーが新しく選んだ表記の確率を、`model` で計算する。
     fn commit_conversion(
         &mut self,
-        model: Option<&mut dyn Model>,
+        model: &mut dyn Model,
         context: &mut Context,
         learning: &mut Learning,
     ) -> String {
         let surface = match self.conversion.take() {
             Some(conversion) => {
-                learning.commit(model, context.preceding(), &conversion.confirmed());
+                let preceding = Preceding {
+                    model: &conversion.context,
+                    committed: &context.committed,
+                };
+                learning.commit(model, preceding, &conversion.confirmed());
                 conversion.surface()
             }
             None => String::new(),
@@ -778,9 +783,14 @@ impl Session {
     ///
     /// 直前の文は残して、確定した文字を後ろに足す。
     /// 入力ソースを切り替えながら打った文で、切り替える前の語を変換に使うためである。
-    pub fn commit(&mut self, context: &mut Context, learning: &mut Learning) -> Response {
+    pub fn commit(
+        &mut self,
+        model: &mut dyn Model,
+        context: &mut Context,
+        learning: &mut Learning,
+    ) -> Response {
         let commit = if self.conversion.is_some() {
-            self.commit_conversion(None, context, learning)
+            self.commit_conversion(model, context, learning)
         } else if self.chosen.is_some() {
             self.commit_prediction(context, learning)
         } else {
@@ -793,8 +803,8 @@ impl Session {
     /// 表示されている文字を確定する。次の入力先が有効になった後に、前の入力先の確定が遅れて来たときに呼ぶ。
     ///
     /// 確定した文字は、次の入力先の cursor の左に無いので、直前の文に足さない。学習には渡す。
-    pub fn commit_late(&mut self, learning: &mut Learning) -> Response {
-        learning.apart(|learning| self.commit(&mut Context::new(), learning))
+    pub fn commit_late(&mut self, model: &mut dyn Model, learning: &mut Learning) -> Response {
+        learning.apart(|learning| self.commit(model, &mut Context::new(), learning))
     }
 
     fn response(&self, handled: bool, commit: String) -> Response {
@@ -901,7 +911,12 @@ mod tests {
         }
 
         fn commit(&mut self) -> Response {
-            self.session.commit(&mut self.context, &mut self.learning)
+            self.commit_with(&mut NoModel)
+        }
+
+        fn commit_with(&mut self, model: &mut dyn Model) -> Response {
+            self.session
+                .commit(model, &mut self.context, &mut self.learning)
         }
 
         fn set_today(&mut self, today: Option<Date>) {
@@ -2717,7 +2732,7 @@ mod tests {
         }
         type_keys(&mut session, "Secret99");
         press(&mut session, Key::Enter);
-        let response = late.commit_late(&mut session.learning);
+        let response = late.commit_late(&mut NoModel, &mut session.learning);
         assert_eq!(response, committed("かいぎ"));
         assert_eq!(session.context.as_str(), "Secret99");
         // 次の入力先の backspace は、「かいぎ」を消した key と数えない。
@@ -3548,11 +3563,75 @@ mod tests {
         let mut session = Typing::new();
         let mut model = kinou_model();
         convert_keys(&mut session, &mut model, "kinou", 2);
-        // 入力ソースを切り替えたときの確定には、model を渡さない。
-        assert_eq!(session.commit(), committed("機能"));
+        assert_eq!(session.commit_with(&mut model), committed("機能"));
         assert_eq!(
             convert_keys(&mut session, &mut model, "kinou", 1),
             converted("機能")
+        );
+    }
+
+    /// 「きのう」を「昨日」にして、「機能」の確率を、ほかの読みの中では替えないくらい低くする model。
+    fn unlikely_kinou_model() -> Fake<impl FnMut(&str, &str) -> Result<String, ModelError>> {
+        kinou_model().scoring(|_, _, surface| {
+            if surface.contains("機能") {
+                -3.3
+            } else {
+                0.0
+            }
+        })
+    }
+
+    #[test]
+    fn commit_and_late_commit_learn_the_surface_for_the_reading() {
+        for late in [false, true] {
+            let mut session = with_context();
+            let mut model = unlikely_kinou_model();
+            convert_keys(&mut session, &mut model, "kinou", 2);
+            model.score_calls.clear();
+            let response = if late {
+                let mut previous = std::mem::take(&mut session.session);
+                previous.commit_late(&mut model, &mut session.learning)
+            } else {
+                session.commit_with(&mut model)
+            };
+            assert_eq!(response, committed("機能"));
+            // 確率は、変換に使った直前の文で計算する。
+            assert_eq!(model.score_calls.len(), 1, "{late}");
+            assert_eq!(model.score_calls[0].0, "昨日の会議で", "{late}");
+            assert_eq!(
+                convert_keys(&mut session, &mut model, "kinou", 1),
+                converted("機能"),
+                "{late}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_of_the_conversion_is_kept_after_command_keys() {
+        let dir = crate::store::testing::TempDir::new();
+        let mut session = Typing {
+            learning: Learning::open(&dir.0, 1_800_000_000),
+            ..Typing::default()
+        };
+        type_keys(&mut session, "kaigide");
+        press(&mut session, Key::Enter);
+        let mut model = unlikely_kinou_model();
+        convert_keys(&mut session, &mut model, "kinou", 1);
+        send(&mut session, with(Key::Char('c'), |m| m.command = true));
+        // 候補の一覧も、確率も、変換に使った直前の文で作る。
+        session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+        assert_eq!(model.list_calls[0].0, "かいぎで");
+        session.handle_key(shifted(Key::Left), &mut model);
+        assert_eq!(
+            model.calls.last(),
+            Some(&("かいぎできの".to_owned(), "う".to_owned()))
+        );
+        session.handle_key(KeyEvent::plain(Key::Enter), &mut model);
+        let record = std::fs::read_to_string(dir.0.join("2027-01-15.tsv")).unwrap();
+        // 確定した表記をつないだ文字は、cmd を使う key で空になっている。model に渡した文字と違うことを記録する。
+        assert_eq!(
+            record,
+            "C\t1800000000\t\tかいぎで\t\t\tかいぎで\nL\t1800000000\t4\nC\t1800000000\t\tきの\tきの\tきの\tきの\tう\tう\tう\tう\n"
         );
     }
 

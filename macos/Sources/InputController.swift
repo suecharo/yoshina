@@ -41,6 +41,28 @@ enum FrontApp {
     }
 }
 
+/// process が終わる前に、最後の確定を、学習の data の file に書き終える。
+///
+/// `macos/install.sh` は SIGTERM で止める。logout と再起動では、macOS が app の終了を求めるか、SIGTERM を送る。
+enum Shutdown {
+    private static var signalSource: DispatchSourceSignal?
+
+    static func observe() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { _ in yoshina_context_settle(Engine.context) }
+        // 既定の動き（すぐに終わる）を止めて、main thread で受け取る。key の処理の途中で書かないためである。
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler {
+            yoshina_context_settle(Engine.context)
+            exit(0)
+        }
+        source.resume()
+        signalSource = source
+    }
+}
+
 /// 入力先 1 つぶんの、key の受け取りと表示。
 ///
 /// macOS は、入力先ごとに 1 つ作り、入力ソースが切り替わるたびに作り直す。key の動きは変換の本体が決める。
@@ -58,7 +80,15 @@ final class YoshinaInputController: IMKInputController {
     /// 次の入力先が、もう有効になっているか。
     private var isLate: Bool { Self.active != nil && Self.active !== self }
 
+    /// 文字の位置を聞く呼び出しが、この秒数より長かった入力先には、候補の一覧を出すときだけ聞く。
+    /// 入力先への呼び出しは、返事が来るまで yoshina を止める。
+    private static let slowSeconds = 0.5
+
     private let session = yoshina_session_new()
+    /// 下線付きの文字を、入力先に表示しているか。
+    private var isComposing = false
+    /// 文字の位置を聞く呼び出しが、`slowSeconds` より長かったか。
+    private var isSlow = false
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
@@ -140,8 +170,23 @@ final class YoshinaInputController: IMKInputController {
 
     /// 入力先の app が確定を求めるときに、macOS が呼ぶ。
     override func commitComposition(_ sender: Any!) {
-        Trace.log("commit-composition \(name)")
+        let ignores = isComposing && (sender as? (any IMKTextInput)).map(Self.ignoresCommit) ?? false
+        Trace.log("commit-composition \(name) ignores=\(ignores ? 1 : 0)")
+        // 確定しないで、入力を続ける。次に表示する文字が、入力先に残った下線付きの文字を置き換える。
+        if ignores { return }
         commitShown(to: sender)
+    }
+
+    /// 入力先が、確定した文字を受け取らない状態か。
+    ///
+    /// 「メモ」は、長い文書で、下線付きの文字があるのに、文書が空で選択の範囲も無いと答える間に、確定を求めることがある。
+    /// この間に確定した文字は、入力先に入らず、残った下線付きの文字を次に置き換えたときに消える。
+    /// 入力先への呼び出しは時間がかかることがあるので、判定が決まったら、残りを聞かない。
+    static func ignoresCommit(_ client: any IMKTextInput) -> Bool {
+        let marked = client.markedRange()
+        return marked.location != NSNotFound && marked.length > 0
+            && client.selectedRange().location == NSNotFound
+            && client.length() == 0
     }
 
     /// 入力先が変わるときと、入力ソースが切り替わるときに、macOS が呼ぶ。
@@ -162,9 +207,9 @@ final class YoshinaInputController: IMKInputController {
     private func commitShown(to sender: Any!) {
         guard let client = sender as? (any IMKTextInput) else { return }
         if isLate {
-            apply(yoshina_session_commit_late(session, Engine.context), to: client, showsCandidates: false)
+            apply(yoshina_session_commit_late(session, Engine.model, Engine.context), to: client, showsCandidates: false)
         } else {
-            apply(yoshina_session_commit(session, Engine.context), to: client)
+            apply(yoshina_session_commit(session, Engine.model, Engine.context), to: client)
         }
     }
 
@@ -174,6 +219,7 @@ final class YoshinaInputController: IMKInputController {
         let commit = String(cString: response.commit)
         let preedit = String(cString: response.preedit)
         let candidates = String(cString: response.candidates)
+        isComposing = !preedit.isEmpty
         if !commit.isEmpty {
             client.insertText(commit, replacementRange: Self.unspecified)
             Probe.didCommit(commit, to: client)
@@ -223,17 +269,33 @@ final class YoshinaInputController: IMKInputController {
             CandidateWindow.shared.hide()
             return
         }
-        var anchor = NSRect.zero
-        client.attributes(forCharacterIndex: Int(response.selected_start), lineHeightRectangle: &anchor)
-        let values = [anchor.origin.x, anchor.origin.y, anchor.size.width, anchor.size.height]
-        if anchor == .zero || !values.allSatisfy(\.isFinite) {
+        let anchor: NSRect
+        if isSlow, let shown = CandidateWindow.shared.anchor {
+            anchor = shown
+        } else {
             // 文字の位置を返さない app では、mouse の位置に表示する。
-            // 無限大か NaN の位置を window に設定すると、process が落ちる。
-            anchor = NSRect(origin: NSEvent.mouseLocation, size: .zero)
+            anchor = position(of: Int(response.selected_start), in: client)
+                ?? NSRect(origin: NSEvent.mouseLocation, size: .zero)
         }
         // 入力中の予測の候補は、どれも選ばれていない。
         let selected = response.candidate < 0 ? nil : Int(response.candidate)
         CandidateWindow.shared.show(candidates: candidates, selected: selected, anchor: anchor)
+    }
+
+    /// 下線付きの文字の `index` 番目の文字の、画面の上での位置。入力先が返さないときは nil である。
+    ///
+    /// 先頭のほかの文字の位置を返さない app では、先頭の文字の位置を返す。
+    private func position(of index: Int, in client: any IMKTextInput) -> NSRect? {
+        for index in index == 0 ? [0] : [index, 0] {
+            var rect = NSRect.zero
+            let started = DispatchTime.now().uptimeNanoseconds
+            client.attributes(forCharacterIndex: index, lineHeightRectangle: &rect)
+            if Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9 > Self.slowSeconds { isSlow = true }
+            // 無限大か NaN の位置を window に設定すると、process が落ちる。
+            let values = [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]
+            if rect != .zero, values.allSatisfy(\.isFinite) { return rect }
+        }
+        return nil
     }
 
     private func setMark(_ style: Int, on text: NSMutableAttributedString, range: NSRange) {

@@ -66,6 +66,9 @@ void yoshina_context_free(YoshinaContext *context);
 // 直前の文のうち、確定した表記をつないだ文字を空にする。前面の app が変わった後に、次の key を渡す前に呼ぶ。
 void yoshina_context_clear(YoshinaContext *context);
 
+// 最後の確定を、学習の data の file に書き終える。process が終わる前に呼ぶ。
+void yoshina_context_settle(YoshinaContext *context);
+
 // 入力先の app から読んだ、cursor の左の文字を渡す。入力を始める key を yoshina_session_handle_key に渡す前に呼ぶ。
 // app は、入力先の app の bundle ID である。left は、入力先の app が返した文字（UTF-8）である。
 // 入力先の app に聞かなかったときと、入力先の app が返さなかったときは、left に NULL を渡す。
@@ -96,10 +99,12 @@ YoshinaResponse yoshina_session_handle_key(
 
 // 表示されている文字を確定して、確定した文字を context の後ろに足す。
 // 入力先が変わるとき、入力ソースが切り替わるとき、入力先の app が確定を求めるときに呼ぶ。
-YoshinaResponse yoshina_session_commit(YoshinaSession *session, YoshinaContext *context);
+// 学習が、ユーザーが新しく選んだ表記の確率を、model で計算する。
+YoshinaResponse yoshina_session_commit(YoshinaSession *session, YoshinaModel *model, YoshinaContext *context);
 
 // 表示されている文字を確定する。次の入力先が有効になった後に、前の入力先の確定が遅れて来たときに呼ぶ。
 // 確定した文字を、context の直前の文に足さない。学習には渡す。
-YoshinaResponse yoshina_session_commit_late(YoshinaSession *session, YoshinaContext *context);
+YoshinaResponse yoshina_session_commit_late(
+    YoshinaSession *session, YoshinaModel *model, YoshinaContext *context);
 
 #endif

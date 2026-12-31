@@ -296,6 +296,21 @@ pub unsafe extern "C" fn yoshina_context_clear(context: *mut YoshinaContext) {
     }
 }
 
+/// 最後の確定を、学習の data の file に書き終える。process が終わる前に呼ぶ。
+///
+/// 最後の確定は、次の key で、ユーザーが消したかが決まるまで、予測の候補の file に書かない。
+///
+/// # Safety
+///
+/// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yoshina_context_settle(context: *mut YoshinaContext) {
+    if let Some(context) = unsafe { context.as_mut() } {
+        context.learning.set_now(now());
+        context.learning.settle();
+    }
+}
+
 /// 入力先の app から読んだ、cursor の左の文字を渡す。入力を始める key を `yoshina_session_handle_key` に渡す前に呼ぶ。
 ///
 /// `app` は、入力先の app の bundle ID である。`left` は、入力先の app が返した文字である。
@@ -410,13 +425,17 @@ pub unsafe extern "C" fn yoshina_session_handle_key(
 
 /// 表示されている文字を確定して、確定した文字を `context` の後ろに足す。
 ///
+/// 学習が、ユーザーが新しく選んだ表記の確率を、`model` で計算する。
+///
 /// # Safety
 ///
 /// `session` は、NULL か、`yoshina_session_new` が返して、まだ消していない値である。
+/// `model` は、NULL か、`yoshina_model_load` が返して、まだ消していない値である。同じ `model` を、2 つの thread から同時に渡さない。
 /// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yoshina_session_commit(
     session: *mut YoshinaSession,
+    model: *mut YoshinaModel,
     context: *mut YoshinaContext,
 ) -> YoshinaResponse {
     let Some(session) = (unsafe { session.as_mut() }) else {
@@ -425,9 +444,11 @@ pub unsafe extern "C" fn yoshina_session_commit(
     let mut no_context = YoshinaContext::empty();
     let context = unsafe { context.as_mut() }.unwrap_or(&mut no_context);
     context.learning.set_now(now());
-    let response = session
-        .session
-        .commit(&mut context.context, &mut context.learning);
+    let YoshinaContext { context, learning } = context;
+    let response = match unsafe { model.as_mut() } {
+        Some(model) => session.session.commit(&mut model.zenz, context, learning),
+        None => session.session.commit(&mut NoModel, context, learning),
+    };
     session.respond(response)
 }
 
@@ -438,10 +459,12 @@ pub unsafe extern "C" fn yoshina_session_commit(
 /// # Safety
 ///
 /// `session` は、NULL か、`yoshina_session_new` が返して、まだ消していない値である。
+/// `model` は、NULL か、`yoshina_model_load` が返して、まだ消していない値である。同じ `model` を、2 つの thread から同時に渡さない。
 /// `context` は、NULL か、`yoshina_context_new` が返して、まだ消していない値である。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yoshina_session_commit_late(
     session: *mut YoshinaSession,
+    model: *mut YoshinaModel,
     context: *mut YoshinaContext,
 ) -> YoshinaResponse {
     let Some(session) = (unsafe { session.as_mut() }) else {
@@ -450,7 +473,11 @@ pub unsafe extern "C" fn yoshina_session_commit_late(
     let mut no_context = YoshinaContext::empty();
     let context = unsafe { context.as_mut() }.unwrap_or(&mut no_context);
     context.learning.set_now(now());
-    let response = session.session.commit_late(&mut context.learning);
+    let learning = &mut context.learning;
+    let response = match unsafe { model.as_mut() } {
+        Some(model) => session.session.commit_late(&mut model.zenz, learning),
+        None => session.session.commit_late(&mut NoModel, learning),
+    };
     session.respond(response)
 }
 
@@ -639,7 +666,8 @@ mod tests {
         }
 
         fn commit(&self) -> Seen {
-            seen(unsafe { yoshina_session_commit(self.session(), self.context) })
+            let no_model = std::ptr::null_mut();
+            seen(unsafe { yoshina_session_commit(self.session(), no_model, self.context) })
         }
 
         fn clear_context(&self) {
@@ -863,14 +891,15 @@ mod tests {
             passed()
         );
         assert_eq!(
-            seen(unsafe { yoshina_session_commit(null, no_context) }),
+            seen(unsafe { yoshina_session_commit(null, no_model, no_context) }),
             passed()
         );
         assert_eq!(
-            seen(unsafe { yoshina_session_commit_late(null, no_context) }),
+            seen(unsafe { yoshina_session_commit_late(null, no_model, no_context) }),
             passed()
         );
         unsafe { yoshina_context_clear(no_context) };
+        unsafe { yoshina_context_settle(no_context) };
         unsafe { yoshina_context_free(no_context) };
         unsafe { yoshina_session_free(null) };
         unsafe { yoshina_model_free(no_model) };
@@ -1012,6 +1041,7 @@ mod tests {
             "yoshina_context_new",
             "yoshina_context_free",
             "yoshina_context_clear",
+            "yoshina_context_settle",
             "yoshina_session_handle_key",
             "yoshina_session_commit",
             "yoshina_session_commit_late",
@@ -1787,6 +1817,43 @@ mod tests {
         // 覚えた内容は、file から読み直せる。
         let reopened = Handle::learning_in(&dir.0);
         assert_eq!(reopened.convert(&model, "kinou"), converted("機能"));
+    }
+
+    #[test]
+    fn model_learns_the_surface_committed_by_switching_the_input_source() {
+        let model = LoadedModel::new();
+        let dir = LearningDir::new("switched");
+        let handle = Handle::learning_in(&dir.0);
+        assert_eq!(handle.convert(&model, "kinou"), converted("昨日"));
+        for _ in 0..2 {
+            handle.key_with(model.0, KEY_SPACE, " ", 0);
+        }
+        let response =
+            seen(unsafe { yoshina_session_commit(handle.session(), model.0, handle.context) });
+        assert_eq!(response, committed("機能"));
+        handle.reopen();
+        handle.clear_context();
+        assert_eq!(handle.convert(&model, "kinou"), converted("機能"));
+    }
+
+    #[test]
+    fn settle_writes_the_last_commit_to_the_file() {
+        let dir = LearningDir::new("settled");
+        let handle = Handle::learning_in(&dir.0);
+        handle.type_keys("arigatou");
+        assert_eq!(handle.key(KEY_RETURN, "\r", 0), committed("ありがとう"));
+        // 確定の直後は、ユーザーが消すかもしれないので、まだ書かない。
+        assert!(
+            Handle::learning_in(&dir.0)
+                .type_keys("ari")
+                .candidates
+                .is_empty()
+        );
+        unsafe { yoshina_context_settle(handle.context) };
+        assert_eq!(
+            Handle::learning_in(&dir.0).type_keys("ari").candidates,
+            ["ありがとう"]
+        );
     }
 
     #[test]

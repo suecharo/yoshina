@@ -92,6 +92,9 @@ final class CandidateListView: NSView {
 final class CandidateWindow {
     static let shared = CandidateWindow()
 
+    /// 一覧を表示した、入力先の文字の位置。一覧を表示していないときは nil である。
+    private(set) var anchor: NSRect?
+
     private let panel: NSPanel
     private let list = CandidateListView()
 
@@ -118,6 +121,7 @@ final class CandidateWindow {
     ///
     /// `anchor` は、入力先の文字の、画面の上での位置である。
     func show(candidates: [Candidate], selected: Int?, anchor: NSRect) {
+        self.anchor = anchor
         let size = list.update(candidates: candidates, selected: selected)
         let gap: CGFloat = 4
         var origin = NSPoint(x: anchor.minX, y: anchor.minY - gap - size.height)
@@ -135,6 +139,7 @@ final class CandidateWindow {
     }
 
     func hide() {
+        anchor = nil
         panel.orderOut(nil)
     }
 }

@@ -735,11 +735,11 @@ impl Learning {
 
     /// ユーザーが変換して確定した文節を覚えて、確定の記録に足す。
     ///
-    /// `context` は、確定する前の直前の文である。`model` を渡すと、ユーザーが新しく選んだ表記の、確率の差を計算する。
-    /// `model` が無いときは、新しく選んだ表記を、同じ読みの文節の表記として覚えない。
+    /// `context` は、変換に使った直前の文である。ユーザーが新しく選んだ表記の、確率の差を、`model` で計算する。
+    /// `model` が error を返したときは、新しく選んだ表記を、同じ読みの文節の表記として覚えない。
     pub(crate) fn commit<'a>(
         &mut self,
-        model: Option<&mut dyn Model>,
+        model: &mut dyn Model,
         context: impl Into<Preceding<'a>>,
         segments: &[Confirmed],
     ) {
@@ -780,7 +780,7 @@ impl Learning {
         }
         wanted.truncate(MAX_SCORED.max(segments.len()));
         let mut gaps: Gaps = HashMap::new();
-        if let (Some(model), false) = (model, wanted.is_empty()) {
+        if !wanted.is_empty() {
             let whole = |replaced: Option<&(usize, String)>| -> String {
                 segments
                     .iter()
@@ -1157,8 +1157,8 @@ impl Learning {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ModelError;
     use crate::model::testing::Fake;
+    use crate::model::{ModelError, NoModel};
     use crate::store::testing::TempDir;
     use proptest::prelude::*;
 
@@ -1194,7 +1194,7 @@ mod tests {
         let shown = learning.apply(model, context, reading, &[segment(reading, surface)]);
         let one = &shown[0];
         learning.commit(
-            Some(model),
+            model,
             context,
             &[Confirmed {
                 reading,
@@ -1804,7 +1804,7 @@ mod tests {
                     learnable: true,
                 })
                 .collect();
-            learning.commit(Some(model), "", &confirmed);
+            learning.commit(model, "", &confirmed);
             surfaces(&shown).join("|")
         };
         assert_eq!(commit(&mut learning, &mut model, "阿", "井戸"), "亜|意");
@@ -2053,7 +2053,7 @@ mod tests {
         let mut learning = Learning::new();
         let mut model = scoring(|_, _, _| 0.0);
         learning.commit(
-            Some(&mut model),
+            &mut model,
             "",
             &[Confirmed {
                 reading: "きのう",
@@ -2096,7 +2096,7 @@ mod tests {
     fn confirmed_segments_and_the_whole_are_predicted_after_the_next_key() {
         let mut learning = Learning::new();
         learning.commit(
-            None,
+            &mut NoModel,
             "",
             &[
                 confirmed("あたらしい", "新しい"),
@@ -2110,7 +2110,7 @@ mod tests {
         assert_eq!(predicted(&learning, "き", "k"), ["企画"]);
         // 後から確定した組が、先に並ぶ。残りが 1 文字の組は、候補にしない。
         learning.set_now(NOW + 1);
-        learning.commit(None, "", &[confirmed("きのう", "機能")]);
+        learning.commit(&mut NoModel, "", &[confirmed("きのう", "機能")]);
         learning.settle();
         assert_eq!(predicted(&learning, "き", ""), ["機能", "企画"]);
         assert_eq!(predicted(&learning, "きの", ""), NONE);
@@ -2119,7 +2119,7 @@ mod tests {
     #[test]
     fn next_commit_also_settles_the_commit_before_it() {
         let mut learning = Learning::new();
-        learning.commit(None, "", &[confirmed("あたらしい", "新しい")]);
+        learning.commit(&mut NoModel, "", &[confirmed("あたらしい", "新しい")]);
         learning.commit_plain("新しい", "きかくです", "きかくです");
         assert_eq!(predicted(&learning, "あ", ""), ["新しい"]);
         assert_eq!(predicted(&learning, "き", ""), NONE);
@@ -2130,7 +2130,7 @@ mod tests {
         let commit = |deleted: usize| {
             let mut learning = Learning::new();
             learning.commit(
-                None,
+                &mut NoModel,
                 "",
                 &[
                     confirmed("あたらしい", "新しい"),
@@ -2160,7 +2160,7 @@ mod tests {
     fn candidates_that_are_not_learnable_and_the_whole_with_them_are_not_predicted() {
         let mut learning = Learning::new();
         learning.commit(
-            None,
+            &mut NoModel,
             "",
             &[
                 Confirmed {
@@ -2188,7 +2188,7 @@ mod tests {
         assert_eq!(predicted(&learning, "よ", ""), NONE);
         // かなが無い読みは、覚えない。
         learning.commit_plain("", "password1", "password1");
-        learning.commit(None, "", &[confirmed("2026", "2026")]);
+        learning.commit(&mut NoModel, "", &[confirmed("2026", "2026")]);
         learning.settle();
         assert_eq!(learning.predict("pass", ""), []);
         assert_eq!(learning.predict("20", ""), []);
@@ -2200,7 +2200,7 @@ mod tests {
         {
             let mut learning = Learning::open(&dir.0, NOW);
             learning.commit(
-                None,
+                &mut NoModel,
                 "",
                 &[
                     confirmed("あたらしい", "新しい"),
@@ -2209,7 +2209,7 @@ mod tests {
             );
             learning.set_now(NOW + 1);
             learning.commit(
-                None,
+                &mut NoModel,
                 "新しい企画",
                 &[confirmed("あたらしいきのう", "新しい機能")],
             );
@@ -2323,7 +2323,7 @@ mod tests {
         let read = |model: &'static str, committed: &'static str| Preceding { model, committed };
         learning.commit_plain(read("貼り付けた文です", "です"), "よろしく", "よろしく");
         learning.commit(
-            None,
+            &mut NoModel,
             read("ほかの人が書いた文", "ですよろしく"),
             &[Confirmed {
                 reading: "きのう",
@@ -2537,7 +2537,7 @@ mod tests {
                     prop_assert_eq!(&shown[0].surface, &surface);
                 }
                 learning.commit(
-                    Some(&mut model),
+                    &mut model,
                     "",
                     &[Confirmed {
                         reading,

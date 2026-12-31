@@ -35,4 +35,5 @@ _ = server
 _ = Engine.model
 _ = Engine.context
 FrontApp.observe()
+Shutdown.observe()
 NSApplication.shared.run()
