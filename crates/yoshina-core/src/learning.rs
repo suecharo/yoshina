@@ -476,6 +476,39 @@ impl Learning {
         self.learn(self.now, event);
     }
 
+    /// 1 つの文節の出来事を覚えて、覚えた内容の file に足す。
+    ///
+    /// その場面で出さないと覚える表記（`Event::Skipped`）は、もう出ないときは、足さない。
+    /// 同じ読みの出来事の数には上限があり、選んだ出来事が押し出されるためである。
+    /// もう出ないかは、ほかの出来事を足した後に調べる。足した出来事が、出さないと覚えた古い出来事を押し出すと、また出るためである。
+    fn remember_segment(&mut self, events: Vec<Event>) {
+        let (skips, others): (Vec<Event>, Vec<Event>) = events
+            .into_iter()
+            .partition(|event| matches!(event, Event::Skipped { .. }));
+        for event in others {
+            self.remember(event);
+        }
+        // 出さないと覚える出来事どうしも押し出すので、足すものが無くなるまで調べる。
+        for _ in 0..skips.len() {
+            let mut added = false;
+            for skip in &skips {
+                if let Event::Skipped {
+                    reading,
+                    surface,
+                    gap,
+                } = skip
+                    && !self.skipped(reading, surface, *gap)
+                {
+                    self.remember(skip.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
     /// 読みが `reading` の文節で、ユーザーが前に選んだ表記のうち、`model` と違う表記を、新しく選んだ順に返す。
     ///
     /// 返すのは、表記、替える確率の差の範囲、選んだ日時である。どの場面でも替えなくなった表記は、返さない。
@@ -774,11 +807,13 @@ impl Learning {
             }
         }
 
-        let mut events: Vec<Event> = Vec::new();
+        // 文節ごとの、覚える出来事。
+        let mut events: Vec<Vec<Event>> = Vec::new();
         let mut pending: Vec<(usize, Vec<Event>)> = Vec::new();
         let mut pairs: Vec<(usize, String, String)> = Vec::new();
         let mut start = 0;
         for (index, one) in segments.iter().enumerate() {
+            let mut on_commit: Vec<Event> = Vec::new();
             let mut on_erase: Vec<Event> = Vec::new();
             if one.learnable {
                 let end = start + one.confirmed.chars().count();
@@ -790,15 +825,16 @@ impl Learning {
                     &left,
                     right,
                     |surface| gaps.get(&(index, surface.to_owned())).copied(),
-                    &mut events,
+                    &mut on_commit,
                     &mut on_erase,
                 );
             }
+            events.push(on_commit);
             pending.push((start, on_erase));
             start += one.confirmed.chars().count();
         }
-        for event in events {
-            self.remember(event);
+        for of_segment in events {
+            self.remember_segment(of_segment);
         }
         if let Some(store) = &self.store {
             let record: Vec<RecordSegment> = segments
@@ -942,7 +978,7 @@ impl Learning {
             .iter()
             .map(|(surface, low, ..)| (surface.as_str(), (low + READING_MARGIN).max(PAIR_LIMIT)))
             .collect();
-        for considered in one.considered {
+        for considered in one.considered.iter().filter(|c| !c.fired) {
             if others
                 .iter()
                 .all(|&(surface, _)| surface != considered.surface)
@@ -953,14 +989,13 @@ impl Learning {
         let mut events = Vec::new();
         for (surface, limit) in others {
             let known = one.considered.iter().find(|c| c.surface == surface);
-            if known.is_some_and(|c| c.fired) {
+            // 同じ読みの表記として出したときは、選ばなかった場面として覚える（`refusals`）。
+            // 表記の中の違う部分として出したときは、同じ読みの表記としても、この場面では出さないと覚える。
+            if known.is_some_and(|c| c.fired && c.rule == Rule::Reading) {
                 continue;
             }
             let gap = known.map(|c| c.gap).or_else(|| gap(surface));
-            // もう出ない表記には、足さない。同じ読みの出来事の数には上限があり、選んだ出来事が押し出される。
-            if let Some(gap) = gap.filter(|&gap| gap <= limit)
-                && !self.skipped(one.reading, surface, gap)
-            {
+            if let Some(gap) = gap.filter(|&gap| gap <= limit) {
                 events.push(Event::Skipped {
                     reading: one.reading.to_owned(),
                     surface: surface.to_owned(),
@@ -1113,9 +1148,7 @@ impl Learning {
         }
         for (start, events) in pending.segments {
             if pending.deleted >= pending.length - start {
-                for event in events {
-                    self.remember(event);
-                }
+                self.remember_segment(events);
             }
         }
     }
@@ -1408,6 +1441,87 @@ mod tests {
         // 戻した場面で「器官」を選ぶと、また出る。
         commit(&mut learning, "", Some("器官"));
         assert_eq!(commit(&mut learning, "", None), "器官");
+    }
+
+    #[test]
+    fn surface_changed_back_again_is_not_replaced_when_the_old_events_are_dropped() {
+        // 直前の文の長さで場面が決まる。文が長いほど、「機関」も「器官」も、確率が低い。
+        fn score(context: &str, _: &str, surface: &str) -> f64 {
+            let scene = context.chars().count() as f64;
+            match surface {
+                "機関" => -(scene * 1.2 + 0.3),
+                "器官" => -(scene * 0.9 + 1.7),
+                _ => 0.0,
+            }
+        }
+        for erase in [false, true] {
+            let dir = TempDir::new();
+            let mut learning = Learning::open(&dir.0, NOW);
+            let mut model = scoring(score);
+            let mut commit = |learning: &mut Learning, scene: usize, confirmed: Option<&str>| {
+                let context = "あ".repeat(scene);
+                convert_and_commit(learning, &mut model, &context, "きかん", "期間", confirmed)
+            };
+            commit(&mut learning, 0, Some("機関"));
+            commit(&mut learning, 1, Some("器官"));
+            // 直前の文が無い場面で戻す。「機関」も、この場面では出さないと覚える。
+            commit(&mut learning, 0, Some("期間"));
+            assert_eq!(commit(&mut learning, 0, None), "期間");
+            // ほかの場面で選び直して、覚えた出来事を、上限の数にする。
+            commit(&mut learning, 5, Some("機関"));
+            commit(&mut learning, 3, Some("器官"));
+            commit(&mut learning, 3, Some("機関"));
+            commit(&mut learning, 4, Some("器官"));
+            assert_eq!(learning.readings["きかん"].len(), MAX_EVENTS);
+            // もう 1 回戻すと、古い出来事が消えても、「機関」に替えない。
+            if erase {
+                assert_eq!(commit(&mut learning, 0, None), "器官");
+                learning.erased();
+                learning.erased();
+                learning.settle();
+            } else {
+                assert_eq!(commit(&mut learning, 0, Some("期間")), "器官");
+            }
+            assert_eq!(commit(&mut learning, 0, None), "期間", "{erase}");
+            let mut loaded = Learning::open(&dir.0, NOW);
+            assert_eq!(commit(&mut loaded, 0, None), "期間", "{erase}");
+        }
+    }
+
+    #[test]
+    fn surface_shown_for_its_replaced_part_and_changed_back_is_not_shown_for_the_same_reading() {
+        fn score(context: &str, _: &str, surface: &str) -> f64 {
+            match (context, surface) {
+                ("体の", "器官") => -3.0,
+                ("組織の", "機関") => -1.0,
+                ("", "器官") => -1.5,
+                (_, "機関" | "器官") => -9.0,
+                _ => 0.0,
+            }
+        }
+        for erase in [false, true] {
+            let mut learning = Learning::new();
+            let mut model = scoring(score);
+            let mut commit = |learning: &mut Learning, context: &str, confirmed: Option<&str>| {
+                convert_and_commit(learning, &mut model, context, "きかん", "期間", confirmed)
+            };
+            commit(&mut learning, "体の", Some("器官"));
+            commit(&mut learning, "組織の", Some("機関"));
+            // 同じ読みの表記は、最後に選んだ「機関」だけを調べる。「器官」は、表記の中の違う部分として出る。
+            if erase {
+                assert_eq!(commit(&mut learning, "", None), "器官");
+                learning.erased();
+                learning.erased();
+                learning.settle();
+            } else {
+                assert_eq!(commit(&mut learning, "", Some("期間")), "器官");
+            }
+            assert_eq!(commit(&mut learning, "", None), "期間", "{erase}");
+            // 「機関」を戻すと、同じ読みの表記として「器官」を調べる。戻した場面では、替えない。
+            assert_eq!(commit(&mut learning, "組織の", Some("期間")), "機関");
+            assert_eq!(commit(&mut learning, "", None), "期間", "{erase}");
+            assert_eq!(commit(&mut learning, "体の", None), "器官", "{erase}");
+        }
     }
 
     #[test]
@@ -2356,7 +2470,10 @@ mod tests {
 
         #[test]
         fn last_confirmed_surface_is_shown_next_and_the_same_after_loading(
-            steps in proptest::collection::vec((0usize..8, 0usize..3), 1..24),
+            // 場面と、確定する表記の番号。`None` は、表示した表記をそのまま確定して、確定の直後に消す。
+            steps in proptest::collection::vec(
+                (0usize..8, proptest::option::weighted(0.8, 0usize..5)), 1..32,
+            ),
         ) {
             // 場面（直前の文の長さ）と表記で、確率の差が決まる。差は、小数が続く値にする。
             fn score(context: &str, _: &str, surface: &str) -> f64 {
@@ -2364,6 +2481,8 @@ mod tests {
                 match surface {
                     "機能" => -(scene * 1.234_567 + 0.300_6),
                     "帰納" => -(scene * 0.876_543 + 1.700_4),
+                    "木の" => -(scene * 0.456_789 + 0.900_7),
+                    "黄の" => -((7.0 - scene) * 0.654_321 + 0.500_2),
                     _ => 0.0,
                 }
             }
@@ -2373,11 +2492,17 @@ mod tests {
             let scenes: Vec<String> = (0..8).map(|count| "あ".repeat(count)).collect();
             for (at, (scene, choice)) in steps.into_iter().enumerate() {
                 learning.set_now(NOW + at as u64);
-                let confirmed = ["昨日", "機能", "帰納"][choice];
+                let chosen = choice.map(|choice| ["昨日", "機能", "帰納", "木の", "黄の"][choice]);
                 convert_and_commit(
-                    &mut learning, &mut model, &scenes[scene], "きのう", "昨日", Some(confirmed),
+                    &mut learning, &mut model, &scenes[scene], "きのう", "昨日", chosen,
                 );
-                // 同じ場面の次の変換では、最後に確定した表記が出る。
+                if chosen.is_none() {
+                    learning.erased();
+                    learning.erased();
+                    learning.settle();
+                }
+                // 同じ場面の次の変換では、最後に確定した表記が出る。消したときは、model が作った表記が出る。
+                let confirmed = chosen.unwrap_or("昨日");
                 let segments = [segment("きのう", "昨日")];
                 let next = learning.apply(&mut model, &scenes[scene], "きのう", &segments);
                 prop_assert_eq!(&next[0].surface, confirmed, "{}", scene);
