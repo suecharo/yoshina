@@ -125,15 +125,14 @@ impl Conversion {
 
     /// 確定する文節を、学習に渡す形にする。
     ///
-    /// 日付の候補と、全角にした候補と、打ったままの読みは、覚えない。
+    /// 1 回の入力のために選ぶ候補（`Candidate::is_for_one_input`）と、打ったままの読みは、覚えない。
     fn confirmed(&self) -> Vec<Confirmed<'_>> {
         self.segments
             .iter()
             .enumerate()
             .map(|(index, segment)| {
                 let candidate = &segment.candidates[segment.selected];
-                let made_from_the_reading = candidate.description == "全角"
-                    || candidate.description.ends_with("の日付")
+                let for_one_input = candidate.is_for_one_input()
                     || (candidate.surface != segment.reading
                         && candidate.surface == self.typed_reading(index));
                 Confirmed {
@@ -142,7 +141,7 @@ impl Conversion {
                     shown: segment.shown(),
                     confirmed: &candidate.surface,
                     considered: &segment.considered,
-                    learnable: !made_from_the_reading,
+                    learnable: !for_one_input,
                 }
             })
             .collect()
@@ -2349,6 +2348,83 @@ mod tests {
         assert_eq!(space(), listed(&["！"], 0));
         assert_eq!(space(), listed(&["！"], 0));
         assert!(model.list_calls.is_empty());
+    }
+
+    #[test]
+    fn long_mark_key_lists_the_wave_and_the_hyphens() {
+        let mut session = Typing::new();
+        let mut model = kinou_model();
+        // 選んだ記号は覚えないので、並びは変わらない。
+        for (spaces, mark) in [
+            (2, "〜"),
+            (3, "-"),
+            (4, "−"),
+            (5, "—"),
+            (6, "ー"),
+            (2, "〜"),
+        ] {
+            assert_eq!(
+                convert_keys(&mut session, &mut model, "-", 1),
+                converted("ー")
+            );
+            let mut response = Response::default();
+            for _ in 1..spaces {
+                response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+            }
+            assert_eq!(response.preedit, mark);
+            assert_eq!(
+                rows(&response),
+                [
+                    ("ー", "長音"),
+                    ("〜", "波線"),
+                    ("-", "半角ハイフン"),
+                    ("−", "全角ハイフン"),
+                    ("—", "ダッシュ"),
+                ]
+            );
+            assert_eq!(press(&mut session, Key::Enter), committed(mark));
+        }
+        assert!(model.calls.is_empty());
+        assert!(model.list_calls.is_empty());
+    }
+
+    #[test]
+    fn wave_candidate_is_second_and_is_not_learned() {
+        let mut session = Typing::new();
+        let mut model = words(&[]).listing(&["いいですねー", "良いですねー"]);
+        for _ in 0..2 {
+            assert_eq!(
+                convert_keys(&mut session, &mut model, "iidesune-", 1),
+                converted("いいですねー")
+            );
+            let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+            assert_eq!(response.preedit, "いいですね〜");
+            assert_eq!(rows(&response)[1], ("いいですね〜", "波線"));
+            assert_eq!(press(&mut session, Key::Enter), committed("いいですね〜"));
+        }
+        // ほかの語の「ー」も、波線にしない。
+        assert_eq!(
+            convert_keys(&mut session, &mut model, "soudane-", 1),
+            converted("そうだねー")
+        );
+    }
+
+    #[test]
+    fn long_mark_separated_from_the_word_lists_the_marks_and_is_not_learned() {
+        let mut session = Typing::new();
+        let mut model = words(&[]);
+        for _ in 0..2 {
+            convert_keys(&mut session, &mut model, "iidesune-", 1);
+            assert_eq!(
+                session.handle_key(shifted(Key::Left), &mut model),
+                segmented(&["いいですね", "ー"], 0)
+            );
+            session.handle_key(KeyEvent::plain(Key::Right), &mut model);
+            let response = session.handle_key(KeyEvent::plain(Key::Space), &mut model);
+            assert_eq!(response.preedit, "いいですね〜");
+            assert_eq!(rows(&response).len(), 5);
+            assert_eq!(press(&mut session, Key::Enter), committed("いいですね〜"));
+        }
     }
 
     #[test]

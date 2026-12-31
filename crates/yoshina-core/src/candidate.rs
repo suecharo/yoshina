@@ -3,13 +3,32 @@
 use crate::convert::{candidates, convert};
 use crate::date::{Date, dated};
 use crate::english::add_english;
+use crate::kana::{is_hiragana, is_kanji};
 use crate::model::Model;
+use crate::segment::is_closer;
 use crate::symbol::fullwidth;
 
 /// 日付の候補を入れる、候補の一覧の中の位置。先頭が 0 である。
 ///
 /// 先頭から `DATE_POSITION` 個の候補を選ぶ space の回数を、日付の候補があっても変えないためである。
 const DATE_POSITION: usize = 3;
+
+/// 全角にした候補の説明。
+const FULLWIDTH: &str = "全角";
+
+/// 「ー」を波線にした候補の説明。
+const WAVE: &str = "波線";
+
+/// 読みが「ー」の 1 文字のときに並べる、「ー」と形が似た記号の、表記と説明。
+///
+/// 形で見分けられないので、すべてに説明を付ける。全角ハイフンは、数字の右に打った `-` と同じ文字である。
+const LONG_MARKS: [(&str, &str); 5] = [
+    ("ー", "長音"),
+    ("\u{301C}", WAVE),
+    ("-", "半角ハイフン"),
+    ("\u{2212}", "全角ハイフン"),
+    ("\u{2014}", "ダッシュ"),
+];
 
 /// 候補の一覧の 1 つの候補。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +58,17 @@ impl Candidate {
             surface: surface.into(),
             description: description.to_owned(),
         }
+    }
+
+    /// その 1 回の入力のために選ぶ候補か。学習で覚えない。
+    ///
+    /// 日付の候補、全角にした候補、「ー」を波線にした候補と、「ー」と形が似た記号である。
+    pub(crate) fn is_for_one_input(&self) -> bool {
+        self.description == FULLWIDTH
+            || self.description.ends_with("の日付")
+            || LONG_MARKS[1..]
+                .iter()
+                .any(|&(_, description)| self.description == description)
     }
 }
 
@@ -83,7 +113,8 @@ pub struct Target<'a> {
 
 /// 画面に表示する候補の一覧を作る。
 ///
-/// `candidate_list` の一覧に、英語の候補（`add_english`）と、打ったままの読みを足す。
+/// `candidate_list` の一覧に、英語の候補（`add_english`）と、「ー」を波線にした候補と、打ったままの読みを足す。
+/// 読みが「ー」の 1 文字のときは、形が似た記号の一覧（`LONG_MARKS`）にする。
 /// 先頭は、変換で最初に表示した表記である。学習で替えた表記のときは、2 番目に model が作った表記を置く。
 /// `count` は、`first` と model が作った候補の、合わせた数の上限である。`today` は今日の日付である。
 pub fn shown_candidates(
@@ -101,6 +132,9 @@ pub fn shown_candidates(
         left,
         right,
     } = target;
+    if reading == LONG_MARKS[0].0 {
+        return long_marks(first);
+    }
     let leading: &[&str] = if first == made {
         &[first]
     } else {
@@ -108,6 +142,7 @@ pub fn shown_candidates(
     };
     let mut list = candidate_list(model, context, reading, leading, count, today);
     add_english(&mut list, leading.len(), left, right);
+    add_wave(&mut list, leading.len());
     push_typed_reading(&mut list, reading, typed);
     list
 }
@@ -149,9 +184,52 @@ fn candidate_list(
     }
     let wide = fullwidth(leading[0]);
     if list.iter().all(|listed| listed.surface != wide) {
-        list.push(Candidate::described(wide, "全角"));
+        list.push(Candidate::described(wide, FULLWIDTH));
     }
     list
+}
+
+/// 「ー」と形が似た記号の一覧を作る。先頭は、変換で表示した表記の `first` である。
+fn long_marks(first: &str) -> Vec<Candidate> {
+    let mut list = vec![Candidate::new(first)];
+    for (surface, description) in LONG_MARKS {
+        let mark = Candidate::described(surface, description);
+        if surface == first {
+            list[0] = mark;
+        } else {
+            list.push(mark);
+        }
+    }
+    list
+}
+
+/// 先頭の表記の末尾の「ー」を波線にした候補を、先頭の `leading` 個のすぐ後ろに入れる。
+///
+/// `leading` 個は、変換で表示した表記と、model が作った表記で、位置を変えない。
+fn add_wave(list: &mut Vec<Candidate>, leading: usize) {
+    let Some(wave) = list.first().and_then(|first| with_wave(&first.surface)) else {
+        return;
+    };
+    let at = leading.min(list.len());
+    if list[..at].iter().any(|listed| listed.surface == wave) {
+        return;
+    }
+    list.retain(|listed| listed.surface != wave);
+    list.insert(at, Candidate::described(wave, WAVE));
+}
+
+/// 末尾の「ー」を波線にした表記を返す。末尾の句読点と閉じる括弧は、除いて見る。
+///
+/// ひらがなか漢字に続く「ー」だけを波線にする。カタカナに続く「ー」は、語の一部である（「サーバー」）。
+fn with_wave(surface: &str) -> Option<String> {
+    let body = surface.trim_end_matches(is_closer);
+    let stem = body.trim_end_matches('ー');
+    let count = body[stem.len()..].chars().count();
+    let left = stem.chars().next_back()?;
+    (count > 0 && (is_hiragana(left) || is_kanji(left))).then(|| {
+        let wave = LONG_MARKS[1].0.repeat(count);
+        format!("{stem}{wave}{}", &surface[body.len()..])
+    })
 }
 
 /// 打ったままの読みを、候補の一覧の末尾に足す。
@@ -472,7 +550,161 @@ mod tests {
         );
     }
 
+    /// 直前の文が無い文節の候補の一覧。`first` は変換で表示した表記、`made` は model が作った表記である。
+    fn shown(listed: &[&str], reading: &str, first: &str, made: &str) -> Vec<Candidate> {
+        let target = Target {
+            context: "",
+            reading,
+            typed: reading,
+            first,
+            model: made,
+            left: "",
+            right: "",
+        };
+        shown_candidates(&mut listing(listed), target, 8, None)
+    }
+
+    #[test]
+    fn long_mark_lists_the_marks_of_similar_shape_with_descriptions() {
+        let list = shown(&["ーー", "あ"], "ー", "ー", "ー");
+        assert_eq!(
+            surfaces(&list),
+            ["ー", "\u{301C}", "-", "\u{2212}", "\u{2014}"]
+        );
+        assert_eq!(
+            descriptions(&list),
+            ["長音", "波線", "半角ハイフン", "全角ハイフン", "ダッシュ"]
+        );
+    }
+
+    #[test]
+    fn long_mark_list_starts_with_the_shown_surface() {
+        // 先頭は、変換で表示した表記である。
+        let list = shown(&[], "ー", "〜", "ー");
+        assert_eq!(surfaces(&list), ["〜", "ー", "-", "\u{2212}", "\u{2014}"]);
+        assert_eq!(list[0].description, "波線");
+        let list = shown(&[], "ー", "棒", "ー");
+        assert_eq!(surfaces(&list)[..3], ["棒", "ー", "〜"]);
+    }
+
+    #[test]
+    fn long_marks_are_listed_only_for_the_single_mark() {
+        for reading in ["ーー", "ー。", "3ー"] {
+            let list = shown(&[], reading, reading, reading);
+            assert_eq!(list[0].surface, reading);
+            assert!(
+                descriptions(&list)
+                    .iter()
+                    .all(|&d| d.is_empty() || d == "全角"),
+                "{reading}"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_that_ends_with_a_long_mark_has_the_wave_second() {
+        let list = shown(
+            &["いいですねー", "良いですねー"],
+            "いいですねー",
+            "いいですねー",
+            "いいですねー",
+        );
+        assert_eq!(
+            surfaces(&list),
+            [
+                "いいですねー",
+                "いいですね〜",
+                "良いですねー",
+                "イイデスネー"
+            ]
+        );
+        assert_eq!(descriptions(&list), ["ひらがな", "波線", "", "カタカナ"]);
+    }
+
+    #[test]
+    fn wave_follows_the_learned_and_the_model_surface() {
+        // 波線にするのは、変換で表示した表記である。
+        let list = shown(
+            &["いいですねー"],
+            "いいですねー",
+            "良いですねー",
+            "いいですねー",
+        );
+        assert_eq!(
+            surfaces(&list),
+            [
+                "良いですねー",
+                "いいですねー",
+                "良いですね〜",
+                "イイデスネー"
+            ]
+        );
+    }
+
+    #[test]
+    fn wave_precedes_the_english_candidates() {
+        let list = shown(&[], "こみっとしたー", "コミットしたー", "コミットしたー");
+        assert_eq!(
+            surfaces(&list)[..3],
+            ["コミットしたー", "コミットした〜", "commit したー"]
+        );
+    }
+
+    #[test]
+    fn with_wave_changes_long_marks_at_the_end() {
+        for (surface, wave) in [
+            ("いいですねー", "いいですね〜"),
+            ("最高ー", "最高〜"),
+            ("そうだねー。", "そうだね〜。"),
+            ("やったー！？", "やった〜！？"),
+            ("（やったー）", "（やった〜）"),
+            // 続いた「ー」は、すべて波線にする。
+            ("すごいーー", "すごい〜〜"),
+            // 途中の「ー」は変えない。
+            ("すごーいー", "すごーい〜"),
+        ] {
+            assert_eq!(with_wave(surface).as_deref(), Some(wave), "{surface}");
+        }
+    }
+
+    #[test]
+    fn with_wave_leaves_other_surfaces() {
+        for surface in [
+            "",
+            "ー",
+            "ーー",
+            "。",
+            "いいですね",
+            "お疲れ様でーす",
+            "サーバー",
+            "サーバー。",
+            "Aー",
+            "3ー",
+            "。ー",
+            "いいですね〜",
+        ] {
+            assert_eq!(with_wave(surface), None, "{surface}");
+        }
+    }
+
     proptest! {
+        #[test]
+        fn wave_is_only_inserted_into_the_list(
+            reading in "[あいねー]{1,5}[。！]{0,2}",
+            listed in proptest::collection::vec("[あいね良〜ー]{1,5}", 0..8),
+        ) {
+            let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+            let list = shown(&listed, &reading, &reading, &reading);
+            prop_assert_eq!(&list[0].surface, &reading);
+            let unique: std::collections::HashSet<&str> = surfaces(&list).into_iter().collect();
+            prop_assert_eq!(unique.len(), list.len());
+            if let Some(wave) = with_wave(&reading) {
+                prop_assert_eq!(&list[1], &Candidate::described(wave.clone(), "波線"));
+                // 波線を「ー」に戻すと、元の表記になる。
+                prop_assert_eq!(wave.replace('〜', "ー"), reading);
+            }
+        }
+
         #[test]
         fn dates_are_only_inserted_into_the_list_without_dates(
             reading in "(きょう|あした|あす|きのう|おととい|あさって|きのうの|かく)",

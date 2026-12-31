@@ -158,7 +158,8 @@ fn is_emoji(c: char) -> bool {
         | '\u{2b55}')
 }
 
-fn is_closer(c: char) -> bool {
+/// 左の文字に付く、句読点と閉じる括弧か。
+pub(crate) fn is_closer(c: char) -> bool {
     "、。？！」』）］｝〉》】".contains(c)
 }
 

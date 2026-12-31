@@ -148,7 +148,7 @@ pub(crate) struct Confirmed<'a> {
     pub confirmed: &'a str,
     /// 変換のときに調べた、覚えた表記。`Learning::apply` が返した値である。
     pub considered: &'a [Considered],
-    /// 覚えてよい表記か。日付の候補、全角にした候補、打ったままの読みは、覚えない。
+    /// 覚えてよい表記か。1 回の入力のために選ぶ候補（`Candidate::is_for_one_input`）と、打ったままの読みは、覚えない。
     pub learnable: bool,
 }
 

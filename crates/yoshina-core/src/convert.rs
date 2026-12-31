@@ -250,8 +250,8 @@ pub(crate) fn candidates(
     count: usize,
 ) -> Vec<String> {
     let mut list: Vec<String> = leading.iter().map(|&surface| surface.to_owned()).collect();
-    // かなも漢字も無い読みは、表記が 1 つしか無い。
-    if !reading.chars().any(is_japanese) {
+    // model に渡さない読みは、表記が 1 つしか無い。
+    if !is_converted(reading) {
         push_new(&mut list, reading);
         return list;
     }
@@ -281,9 +281,8 @@ fn push_new(list: &mut Vec<String>, candidate: &str) {
 ///
 /// 表記と、読みを分けて渡したかを返す。表記の中の、model がかなから作った全角の数字は、半角にする。
 /// 右の部分を渡すときは、左の部分の表記を、直前の文の後ろに足す。
-/// かなも漢字も無い読みは、model に渡さない。
 fn convert_long(model: &mut dyn Model, context: &str, reading: &str) -> (String, bool) {
-    if !reading.chars().any(is_japanese) {
+    if !is_converted(reading) {
         return (reading.to_owned(), false);
     }
     match model.convert(context, reading) {
@@ -300,6 +299,13 @@ fn convert_long(model: &mut dyn Model, context: &str, reading: &str) -> (String,
             (surface, true)
         }
     }
+}
+
+/// model に渡して変換する読みか。「ー」のほかのかなか、漢字がある読みである。
+///
+/// 「ー」だけを渡すと、model が「ー」を足すことがある（「ーー」が「ーーー」）。
+fn is_converted(reading: &str) -> bool {
+    reading.chars().any(|c| is_japanese(c) && c != 'ー')
 }
 
 fn starts_with_digit(text: &str) -> bool {
@@ -580,6 +586,21 @@ mod tests {
             assert_eq!(convert(&mut model, "直前の文", reading), reading);
         }
         assert!(model.calls.is_empty());
+    }
+
+    #[test]
+    fn convert_long_marks_without_other_kana_are_not_passed_to_the_model() {
+        // 「ー」を 1 つ足す model。
+        let mut model = Fake::new(|_, reading| Ok(format!("{reading}ー"))).listing(&["ーーー"]);
+        for reading in ["ー", "ーー", "ーー。", "3ー", "10ー20"] {
+            assert_eq!(convert(&mut model, "直前の文", reading), reading);
+            assert_eq!(
+                candidates(&mut model, "直前の文", reading, &[reading], 8),
+                [reading]
+            );
+        }
+        assert!(model.calls.is_empty());
+        assert!(model.list_calls.is_empty());
     }
 
     #[test]
@@ -1393,7 +1414,8 @@ mod tests {
         ) {
             let mut model = Fake::new(|_, reading| Ok(to_katakana(reading)));
             let surface = convert(&mut model, &context, &reading);
-            if reading.chars().any(is_japanese) {
+            // 「ー」のほかにかなが無い読みは、model に渡さない。
+            if reading.chars().any(|c| is_japanese(c) && c != 'ー') {
                 prop_assert_eq!(surface, to_katakana(&reading));
                 prop_assert_eq!(&model.calls, &[call(&context, &reading)]);
             } else {
