@@ -64,11 +64,12 @@ enum Probe {
     }
 
     /// macOS が持つ、window の共有の設定。記録に書く形で返す。0 は、画面の共有と録画から外す設定である。
-    /// 画面に出ていない window は、`-` である。
+    /// 画面に出ていない window は、`-` である。1 回も出していない window の番号は、-1 である。
     static func sharing(of windowNumber: Int) -> String {
         #if YOSHINA_TRACE
+            guard let id = CGWindowID(exactly: windowNumber) else { return "sharing=-" }
             let windows =
-                CGWindowListCopyWindowInfo([.optionOnScreenOnly, .optionIncludingWindow], CGWindowID(windowNumber))
+                CGWindowListCopyWindowInfo([.optionOnScreenOnly, .optionIncludingWindow], id)
                 as? [[String: Any]] ?? []
             let state = windows.first { ($0[kCGWindowNumber as String] as? Int) == windowNumber }
                 .flatMap { $0[kCGWindowSharingState as String] as? Int }
